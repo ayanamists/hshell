@@ -1,0 +1,78 @@
+cabal-version: 3.0
+name: hshell
+version: 0.1.0.0
+synopsis: Monad-agnostic, xshell-inspired Haskell subprocess & scripting glue
+description:
+  Compile-time @[cmd|...|]@ QuasiQuoter, platform-native 'OsString'\/'OsPath' command
+  representation, composable WAI-style execution middlewares, lexically scoped virtual
+  working directories and environment defaults ('MonadShellScope'), virtual-cwd-aware
+  filesystem helpers ('Shell.FS'), and return-type-polymorphic output decoding ('FromResult').
+license: BSD-3-Clause
+author: ayanamists
+maintainer: me@ayayaya.org
+category: System, Shell
+build-type: Simple
+extra-doc-files:
+  README.md
+  CHANGELOG.md
+
+common defaults
+  default-language: GHC2021
+  ghc-options:
+    -Wall
+    -Wcompat
+    -Werror=incomplete-patterns
+    -Werror=incomplete-uni-patterns
+    -Werror=incomplete-record-updates
+    -Werror=x-partial
+    -Werror=partial-fields
+    -Werror=incomplete-record-selectors
+    -Werror=missing-fields
+    -Werror=missing-methods
+
+library
+  import: defaults
+  hs-source-dirs: src
+  exposed-modules:
+    Shell
+    Shell.Cmd
+    Shell.FS
+    Shell.Process
+    Shell.QQ
+  build-depends:
+    aeson >=2.1 && <2.3,
+    async >=2.2 && <2.3,
+    base >=4.16 && <4.22,
+    bytestring >=0.11 && <0.13,
+    containers >=0.6 && <0.8,
+    directory >=1.3.7 && <1.4,
+    filepath >=1.4 && <1.6,
+    mtl >=2.2 && <2.4,
+    os-string >=2.0 && <2.1,
+    process >=1.6 && <1.7,
+    template-haskell >=2.18 && <2.24,
+    text >=2.0 && <2.2,
+    transformers >=0.5 && <0.7
+
+test-suite hshell-tests
+  import: defaults
+  type: exitcode-stdio-1.0
+  hs-source-dirs: test
+  main-is: Main.hs
+  other-modules:
+    ShellSpec
+  ghc-options: -threaded -rtsopts -with-rtsopts=-N
+  build-depends:
+    QuickCheck >=2.14 && <3,
+    aeson,
+    base,
+    bytestring,
+    containers,
+    directory,
+    filepath,
+    hshell,
+    hspec >=2.11 && <3,
+    os-string >=2.0 && <2.1,
+    temporary >=1.3 && <1.4,
+    text,
+    transformers

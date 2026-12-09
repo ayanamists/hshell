@@ -1,0 +1,670 @@
+{-# LANGUAGE DerivingStrategies #-}
+{-# LANGUAGE GeneralizedNewtypeDeriving #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE QuasiQuotes #-}
+
+module ShellSpec (spec) where
+
+import Control.Exception (SomeException, try)
+import Control.Monad (forM_, when)
+import Control.Monad.IO.Class (liftIO)
+import Control.Monad.Trans.Class (lift)
+import Control.Monad.Trans.Except (ExceptT, runExceptT, throwE)
+import Control.Monad.Trans.Reader (ReaderT, runReaderT)
+import Control.Monad.Trans.State.Strict (State, get, modify', runState)
+import Data.Aeson (Value, encode, object, (.=))
+import Data.ByteString qualified as BS
+import Data.ByteString.Lazy qualified as BL
+import Data.Either (isLeft, isRight)
+import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
+import Data.Maybe (fromMaybe)
+import Data.Text (Text)
+import Data.Text qualified as Text
+import Data.Text.Encoding qualified as Text
+import Data.Word (Word8)
+import Shell
+import Shell.FS qualified as FS
+import Shell.Process (execIO, execIO_, execIOWith, execIOWith_, localProcessRunner, sh, tryExecIO)
+import System.Directory (canonicalizePath, createDirectory)
+import System.FilePath ((</>))
+import System.IO.Temp (withSystemTempDirectory)
+import Test.Hspec
+import Test.Hspec.QuickCheck (prop)
+import Test.QuickCheck
+
+-- ---------------------------------------------------------------------------
+-- Pure zero-IO MonadShell instance (proves Monad-agnosticism!)
+-- ---------------------------------------------------------------------------
+
+newtype PureShell a = PureShell
+  (State ([Cmd], Cmd -> Either CmdError CmdOutput) a)
+  deriving newtype (Functor, Applicative, Monad)
+
+instance MonadShell PureShell where
+  execCmd c = PureShell $ do
+    (seen, fn) <- get
+    modify' (const (seen <> [c], fn))
+    pure (fn c)
+
+runPureShell :: (Cmd -> Either CmdError CmdOutput) -> PureShell a -> (a, [Cmd])
+runPureShell fn (PureShell st) =
+  let (res, (seen, _)) = runState st ([], fn)
+   in (res, seen)
+
+-- ---------------------------------------------------------------------------
+-- QuickCheck generators
+-- ---------------------------------------------------------------------------
+
+-- | Adversarial shell-injection strings (spaces, pipes, subshells, quotes, newlines).
+newtype AdversarialText = AdversarialText Text
+  deriving stock (Eq, Show)
+
+instance Arbitrary AdversarialText where
+  arbitrary =
+    AdversarialText . Text.concat
+      <$> listOf1
+        ( frequency
+            [ (3, Text.pack <$> listOf1 (elements (['a' .. 'z'] <> ['A' .. 'Z'] <> ['0' .. '9'] <> " _-./:")))
+            , (2, elements ["; rm -rf /", "$(whoami)", "`id`", " | cat ", " && false ", "'quoted'", "\"dq\"", "\nline2", "\ttab", "{}", "{{}}", "\\\\"])
+            ]
+        )
+
+newtype SafeQuotedText = SafeQuotedText String
+  deriving stock (Eq, Show)
+
+instance Arbitrary SafeQuotedText where
+  arbitrary =
+    SafeQuotedText
+      <$> listOf (elements (['a' .. 'z'] <> ['A' .. 'Z'] <> ['0' .. '9'] <> " \t-_./:;|$()[]\\!@#%^&*+=,\""))
+
+newtype SecretToken = SecretToken Text
+  deriving stock (Eq, Show)
+
+instance Arbitrary SecretToken where
+  arbitrary = do
+    len <- chooseInt (8, 32)
+    chars <- vectorOf len (elements (['a' .. 'z'] <> ['A' .. 'Z'] <> ['0' .. '9'] <> "_-"))
+    pure (SecretToken ("tok_" <> Text.pack chars))
+
+-- | Non-empty POSIX byte payload containing non-UTF-8 bytes (0x80..0xff) without NUL, LF, or CR.
+newtype NonUtf8LineBytes = NonUtf8LineBytes BS.ByteString
+  deriving stock (Eq, Show)
+
+instance Arbitrary NonUtf8LineBytes where
+  arbitrary = do
+    bytes <- listOf1 (elements ([0x20 .. 0x7e] <> [0x80 .. 0xff] :: [Word8]))
+    pure (NonUtf8LineBytes (BS.pack bytes))
+
+okOut :: BS.ByteString -> CmdOutput
+okOut bytes = CmdOutput 0 bytes BS.empty
+
+-- ---------------------------------------------------------------------------
+-- Spec
+-- ---------------------------------------------------------------------------
+
+spec :: Spec
+spec = describe "Shell glue library" $ do
+  describe "Template lexer & [cmd|...|] QuasiQuoter (injection safety & syntax)" $ do
+    prop "never splits an interpolated standalone argument even with adversarial shell metacharacters" $
+      \(AdversarialText payload) ->
+        let c = [cmd|echo {payload}|]
+         in cmdProgramLossy c === "echo" .&&. cmdArgsLossy c === [payload]
+
+    prop "never splits an in-word interpolated argument regardless of payload contents" $
+      \(AdversarialText payload) ->
+        let c = [cmd|git --opt={payload}:suffix|]
+         in cmdArgsLossy c === ["--opt=" <> payload <> ":suffix"]
+
+    prop "spreads [Text] arguments verbatim via {xs...} (ToArgs)" $
+      \(xs :: [AdversarialText]) ->
+        let ts = [t | AdversarialText t <- xs]
+            c = [cmd|echo {ts...}|]
+         in cmdArgsLossy c === ts
+
+    prop "spreads [String] arguments verbatim via {xs...} without overlapping instances" $
+      \(xs :: [SafeQuotedText]) ->
+        let ss = [s | SafeQuotedText s <- xs]
+            c = [cmd|echo {ss...}|]
+         in cmdArgsLossy c === map Text.pack ss
+
+    prop "expands Maybe Text via {mx...} to 0 args on Nothing and 1 arg on Just" $
+      \(mx :: Maybe AdversarialText) ->
+        let mt = (\(AdversarialText t) -> t) <$> mx
+            c = [cmd|tool --head {mt...} --tail|]
+         in cmdArgsLossy c === (["--head"] <> maybe [] pure mt <> ["--tail"])
+
+    prop "preserves arbitrary non-UTF-8 OsPath values losslessly through [cmd|...|] and {xs...}" $
+      \(xs :: [NonUtf8LineBytes]) ->
+        let rawPaths = [osFromRawBytes bs | NonUtf8LineBytes bs <- xs]
+            c = [cmd|stat -- {rawPaths...}|]
+         in cmdArgs c === (osFromText "--" : rawPaths)
+
+    prop "preserves arbitrary single-quoted literals without braces as one CompoundToken" $
+      \(SafeQuotedText s) ->
+        lexTemplate ("cmd '" <> s <> "'")
+          === Right
+            [ CompoundToken [LitPart "cmd"]
+            , CompoundToken (if null s then [] else [LitPart (Text.pack s)])
+            ]
+
+    it "handles empty quotes, spaces, double-quote escapes, and {{ }} brace escapes" $ do
+      let sha = "deadbeef" :: Text
+          c = [cmd|git commit "" '' 'hello world' "a \"b\" \\c" {sha}^{{commit}}|]
+      cmdProgramLossy c `shouldBe` "git"
+      cmdArgsLossy c `shouldBe` ["commit", "", "", "hello world", "a \"b\" \\c", "deadbeef^{commit}"]
+
+    it "supports multi-line templates (splitting on newlines outside quotes, preserving them inside quotes)" $ do
+      let url = "https://git.example/repo.git" :: Text
+          branch = "main" :: Text
+          c =
+            [cmd|
+              git fetch --no-tags -- {url}
+                +refs/heads/{branch}:refs/remotes/origin/{branch}
+                --message 'line1
+line2'
+            |]
+      cmdProgramLossy c `shouldBe` "git"
+      cmdArgsLossy c
+        `shouldBe` [ "fetch"
+                   , "--no-tags"
+                   , "--"
+                   , url
+                   , "+refs/heads/main:refs/remotes/origin/main"
+                   , "--message"
+                   , "line1\nline2"
+                   ]
+
+    it "supports dynamic program names via ToArg" $ do
+      let bin = "/usr/bin/env" :: FilePath
+          port = 8081 :: Int
+          c = [cmd|{bin} --port {port}|]
+      cmdProgramLossy c `shouldBe` "/usr/bin/env"
+      cmdArgsLossy c `shouldBe` ["--port", "8081"]
+
+    it "rejects malformed templates with precise LexError values" $ do
+      lexTemplate "" `shouldBe` Left EmptyTemplate
+      lexTemplate "   \t\n  " `shouldBe` Left EmptyTemplate
+      lexTemplate "echo 'unterminated" `shouldBe` Left (UnclosedQuote '\'')
+      lexTemplate "echo \"unterminated" `shouldBe` Left (UnclosedQuote '"')
+      lexTemplate "echo {unclosed" `shouldBe` Left UnclosedBrace
+      lexTemplate "echo stray}" `shouldBe` Left StrayCloseBrace
+      lexTemplate "echo {}" `shouldBe` Left EmptyInterpolation
+      lexTemplate "echo {   }" `shouldBe` Left EmptyInterpolation
+      lexTemplate "echo {123bad}" `shouldBe` Left (InvalidIdentifier "123bad")
+      lexTemplate "echo {BadUpper}" `shouldBe` Left (InvalidIdentifier "BadUpper")
+      lexTemplate "echo {...}" `shouldBe` Left EmptyInterpolation
+      lexTemplate "echo {123...}" `shouldBe` Left (InvalidIdentifier "123")
+      lexTemplate "echo '{xs...}'" `shouldBe` Left (SpreadInCompoundToken "xs")
+      lexTemplate "echo --flag={xs...}" `shouldBe` Left (SpreadInCompoundToken "xs")
+      lexTemplate "echo {xs...}tail" `shouldBe` Left (SpreadInCompoundToken "xs")
+      lexTemplate "echo {xs...}" `shouldBe` Right [CompoundToken [LitPart "echo"], SpreadVar "xs"]
+
+  describe "Secret redaction & pure Cmd modifiers" $ do
+    prop "renderCmd never leaks any secret argument token when 'secret' is applied" $
+      \(SecretToken tok) ->
+        let c = [cmd|curl -H Authorization:{tok} --data {tok}|] & secret
+            rendered = renderCmd c
+         in counterexample (Text.unpack rendered) $
+              not (tok `Text.isInfixOf` rendered)
+                .&&. rendered === "curl <redacted>"
+
+    it "preserves pure immutability across modifiers and prepends defaults in envOverlayMiddleware" $ do
+      let base = [cmd|echo hi|]
+          modified = base & inDir "/tmp" & withEnv "A" "1" & unsetEnv "B" & withTimeout 15 & prependArgs ["-n"]
+      cmdCwd base `shouldBe` Nothing
+      cmdEnvLossy base `shouldBe` []
+      cmdArgsLossy base `shouldBe` ["hi"]
+      cmdCwd modified `shouldBe` Just (osFromText "/tmp")
+      cmdEnvLossy modified `shouldBe` [("A", Just "1"), ("B", Nothing)]
+      cmdArgsLossy modified `shouldBe` ["-n", "hi"]
+      -- Middleware prepends defaults so per-command env wins
+      let wrapped = envOverlayMiddleware [("A", Just "default"), ("C", Just "3")] (\c -> pure (Right (okOut (Text.encodeUtf8 (Text.pack (show (cmdEnvLossy c)))))))
+      Right out <- wrapped modified
+      Text.decodeUtf8 (outStdout out)
+        `shouldBe` Text.pack (show ([("A", Just "default"), ("C", Just "3"), ("A", Just "1"), ("B", Nothing)] :: [(Text, Maybe Text)]))
+
+  describe "FromResult output DWIM algebraic laws" $ do
+    prop "Text strips at most one trailing LF or CRLF and is invertible" $
+      \(SafeQuotedText raw) ->
+        let t = Text.pack raw
+            c = [cmd|echo|]
+         in fromResult @Text c (Right (okOut (Text.encodeUtf8 (t <> "\n")))) === Right t
+              .&&. fromResult @Text c (Right (okOut (Text.encodeUtf8 (t <> "\r\n")))) === Right t
+              .&&. fromResult @Text c (Right (okOut (Text.encodeUtf8 (t <> "\n\n")))) === Right (t <> "\n")
+
+    it "rejects invalid UTF-8 for Text while LossyText and OsPath succeed losslessly" $ do
+      let badBytes = BS.pack [0xff, 0xfe, 0x61]
+          c = [cmd|cat|]
+      fromResult @Text c (Right (okOut badBytes)) `shouldSatisfy` isLeft
+      fromResult @LossyText c (Right (okOut badBytes)) `shouldSatisfy` isRight
+      fromResult @OsPath c (Right (okOut (badBytes <> "\n"))) `shouldBe` Right (osFromRawBytes badBytes)
+
+    prop "OsPath, [OsPath], and NullSeparated [OsPath] preserve arbitrary non-UTF-8 bytes" $
+      \(xs :: [NonUtf8LineBytes]) ->
+        let rawList = [bs | NonUtf8LineBytes bs <- xs]
+            expected = map osFromRawBytes rawList
+            joinedLines = if null rawList then BS.empty else BS.intercalate "\n" rawList <> "\n"
+            joinedNulls = if null rawList then BS.empty else BS.intercalate "\0" rawList <> "\0"
+            c = [cmd|find|]
+         in fromResult @[OsPath] c (Right (okOut joinedLines)) === Right expected
+              .&&. fromResult @(NullSeparated [OsPath]) c (Right (okOut joinedNulls)) === Right (NullSeparated expected)
+
+    prop "Bool maps exit 0 -> True, CmdFailed -> False, and preserves spawn/timeout faults" $
+      \(Positive code) ->
+        let c = [cmd|test|]
+            failed = CmdFailed "test" code "" ""
+            spawnErr = CmdSpawnError "test" "ENOENT"
+            timeoutErr = CmdTimeout "test" 5
+         in fromResult @Bool c (Right (okOut "")) === Right True
+              .&&. fromResult @Bool c (Left failed) === Right False
+              .&&. fromResult @Bool c (Left spawnErr) === Left spawnErr
+              .&&. fromResult @Bool c (Left timeoutErr) === Left timeoutErr
+
+    prop "Maybe Text maps exit 0 -> Just, CmdFailed -> Nothing, and preserves spawn/timeout/decode faults" $
+      \(SafeQuotedText raw) (Positive code) ->
+        let t = Text.pack raw
+            c = [cmd|test|]
+            failed = CmdFailed "test" code "" ""
+            timeoutErr = CmdTimeout "test" 10
+            badUtf8 = BS.pack [0xff, 0xfe]
+         in fromResult @(Maybe Text) c (Right (okOut (Text.encodeUtf8 (t <> "\n")))) === Right (Just t)
+              .&&. fromResult @(Maybe Text) c (Left failed) === Right Nothing
+              .&&. fromResult @(Maybe Text) c (Left timeoutErr) === Left timeoutErr
+              .&&. isLeft (fromResult @(Maybe Text) c (Right (okOut badUtf8)))
+
+    prop "Json and Value round-trip arbitrary Map Text Int payloads and (?.) extracts fields" $
+      \(pairs :: [(SafeQuotedText, Int)]) ->
+        let m :: Map Text Int
+            m = Map.fromList [(Text.pack k, v) | (SafeQuotedText k, v) <- pairs]
+            bytes = BL.toStrict (encode m)
+            c = [cmd|tool --json|]
+         in fromResult @(Json (Map Text Int)) c (Right (okOut bytes)) === Right (Json m)
+              .&&. isRight (fromResult @Value c (Right (okOut bytes)))
+
+    it "extracts nested JSON fields with (?.) and asText/asInt/asBool" $ do
+      let val = object ["state" .= ("closed" :: Text), "count" .= (7 :: Int), "ok" .= True]
+      (val ?. "state" >>= asText) `shouldBe` Just "closed"
+      (val ?. "count" >>= asInt) `shouldBe` Just 7
+      (val ?. "ok" >>= asBool) `shouldBe` Just True
+      (val ?. "missing" >>= asText) `shouldBe` Nothing
+
+  describe "Control-flow combinators (firstSuccess, earlyReturn, Managed)" $ do
+    prop "firstSuccess short-circuits on the first Right and preserves exact error order when all fail" $
+      \(steps :: [Either Int String]) ->
+        let numbered = zip [0 :: Int ..] steps
+            actions :: [ExceptT Int (State [Int]) String]
+            actions =
+              [ do
+                  lift (modify' (<> [idx]))
+                  either throwE pure outcome
+              | (idx, outcome) <- numbered
+              ]
+            (res, executed) = runState (runExceptT (firstSuccess actions)) []
+         in case [(i, ok) | (i, Right ok) <- numbered] of
+              ((firstIdx, expectedOk) : _) ->
+                res === Right expectedOk .&&. executed === [0 .. firstIdx]
+              [] ->
+                res === Left [e | Left e <- steps] .&&. executed === map fst numbered
+
+    prop "earlyReturn exits immediately at throwE without executing subsequent steps" $
+      \(trigger :: Bool) (val :: Int) ->
+        let prog :: State [Text] Int
+            prog = earlyReturn $ do
+              lift (modify' (<> ["before"]))
+              when trigger (throwE val)
+              lift (modify' (<> ["after"]))
+              pure (val + 1)
+            (res, trace) = runState prog []
+         in if trigger
+              then res === val .&&. trace === ["before"]
+              else res === (val + 1) .&&. trace === ["before", "after"]
+
+    prop "Managed releases resources in strict LIFO order on normal exit and mid-block exception" $
+      \(NonNegative rawN) (NonNegative rawFailAt) -> ioProperty $ do
+        let n = (rawN `mod` 10) + 1
+            failAfter = rawFailAt `mod` (n + 1)
+        releasedNormal <- newIORef ([] :: [Int])
+        runManaged $
+          forM_ [1 .. n] $ \i ->
+            managed (pure i) (\k -> modifyIORef' releasedNormal (<> [k]))
+        gotNormal <- readIORef releasedNormal
+
+        releasedErr <- newIORef ([] :: [Int])
+        _ <- try @SomeException $
+          runManaged $ do
+            forM_ [1 .. n] $ \i -> do
+              _ <- managed (pure i) (\k -> modifyIORef' releasedErr (<> [k]))
+              when (i == failAfter) (liftIO (ioError (userError "boom")))
+        gotErr <- readIORef releasedErr
+        let expectedErr = if failAfter == 0 then reverse [1 .. n] else reverse [1 .. failAfter]
+        pure (gotNormal === reverse [1 .. n] .&&. gotErr === expectedErr)
+
+  describe "Monad-agnostic execution, middleware examples & real runners" $ do
+    it "runs a MonadShell workflow in a pure zero-IO State Monad" $ do
+      let workflow :: (MonadShell m) => Text -> m (Either CmdError (Text, Bool))
+          workflow ref = runExceptT $ do
+            sha <- runWith id [cmd|git rev-parse {ref}|]
+            ok <- runWith id [cmd|git merge-base --is-ancestor {sha} HEAD|]
+            pure (sha, ok)
+          fake c
+            | cmdArgsLossy c == ["rev-parse", "main"] = Right (okOut "abc123\n")
+            | cmdArgsLossy c == ["merge-base", "--is-ancestor", "abc123", "HEAD"] = Left (CmdFailed (renderCmd c) 1 "" "")
+            | otherwise = Left (CmdSpawnError (renderCmd c) "unexpected")
+          (res, seen) = runPureShell fake (workflow "main")
+      res `shouldBe` Right ("abc123", False)
+      map cmdArgsLossy seen
+        `shouldBe` [ ["rev-parse", "main"]
+                   , ["merge-base", "--is-ancestor", "abc123", "HEAD"]
+                   ]
+
+    it "demonstrates set -x traceMiddleware with automatic secret redaction" $ do
+      logged <- newIORef ([] :: [Text])
+      let sink line = modifyIORef' logged (<> [line])
+          runner = traceMiddleware sink (\_ -> pure (Right (okOut "ok\n")))
+      runShellT runner $ do
+        _ <- tryRun @Text [cmd|git status --short|]
+        _ <- tryRun @Text ([cmd|curl -H Bearer:super-secret-token https://example.test|] & secret)
+        pure ()
+      linesLogged <- readIORef logged
+      linesLogged
+        `shouldBe` [ "$ git status --short"
+                   , "$ curl <redacted>"
+                   ]
+
+    it "executes real subprocesses via localProcessRunner (cwd, env, unsetEnv, stdin, Bool, timeout)" $
+      withSystemTempDirectory "shell-spec-" $ \tmpDir -> do
+        canonTmp <- canonicalizePath tmpDir
+        runShellT localProcessRunner $ do
+          out <- tryRun @Text [cmd|/bin/echo hello world|]
+          liftIO $ out `shouldBe` Right "hello world"
+
+          pwdOut <- tryRun @Text ([cmd|/bin/pwd|] & inDir canonTmp)
+          canonPwd <- liftIO $ canonicalizePath (Text.unpack (fromMaybe "" (either (const Nothing) Just pwdOut)))
+          liftIO $ canonPwd `shouldBe` canonTmp
+
+          -- End-to-end OsPath output -> inDirOs chaining + NullSeparated [OsPath]
+          pwdOs <- tryRun @OsPath ([cmd|/bin/pwd|] & inDirText (Text.pack canonTmp))
+          case pwdOs of
+            Left err -> liftIO $ expectationFailure ("pwdOs failed: " <> show err)
+            Right dirOs -> do
+              pwdOs2 <- tryRun @OsPath ([cmd|/bin/pwd|] & inDirOs dirOs)
+              liftIO $ pwdOs2 `shouldBe` Right dirOs
+
+          -- Output-side non-UTF-8 OsPath capture is 100% lossless via raw pipe bytes
+          let nonUtf8Bytes = BS.pack [0x66, 0x6f, 0x6f, 0xff, 0xfe]
+              nonUtf8Os = osFromRawBytes nonUtf8Bytes
+          capturedNonUtf8Os <- tryRun @OsPath ([cmd|/bin/cat|] & withStdin (nonUtf8Bytes <> "\n"))
+          liftIO $ capturedNonUtf8Os `shouldBe` Right nonUtf8Os
+
+          -- Input-side non-UTF-8 OsString fails closed with CmdSpawnError on System.Process
+          -- rather than silently truncating bytes via GHC's getForeignEncoding
+          spawnReject <- tryRun @OsPath [cmd|/usr/bin/printf %s {nonUtf8Os}|]
+          liftIO $ case spawnReject of
+            Left (CmdSpawnError _ _) -> pure ()
+            other -> expectationFailure ("expected fail-closed CmdSpawnError, got: " <> show other)
+
+          nullPaths <- tryRun @(NullSeparated [OsPath]) [cmd|/usr/bin/printf 'a\nb\000c\000'|]
+          liftIO $ nullPaths `shouldBe` Right (NullSeparated [osFromText "a\nb", osFromText "c"])
+
+          envOut <-
+            tryRun @Text $
+              [cmd|/bin/sh -c 'printf "%s|%s" "$SHELL_SPEC_A" "${{SHELL_SPEC_B-unset}}"'|]
+                & withEnv "SHELL_SPEC_A" "alpha"
+                & withEnv "SHELL_SPEC_B" "beta"
+                & unsetEnv "SHELL_SPEC_B"
+          liftIO $ envOut `shouldBe` Right "alpha|unset"
+
+          stdinOut <- tryRun @Text ([cmd|/bin/cat|] & withStdin "piped-payload\n")
+          liftIO $ stdinOut `shouldBe` Right "piped-payload"
+
+          stdinTextOut <- tryRun @Text ([cmd|/bin/cat|] & withStdinText "你好-stdin\n")
+          liftIO $ stdinTextOut `shouldBe` Right "你好-stdin"
+
+          -- >256KB bidirectional stdin/stdout round-trip: would deadlock OS pipe buffers if stdin were synchronous
+          let bigPayload = BS.replicate (256 * 1024) 0x61
+          bigOut <- tryRun @BS.ByteString ([cmd|/bin/cat|] & withStdin bigPayload & withTimeout 5)
+          liftIO $ bigOut `shouldBe` Right bigPayload
+
+          -- Large stdin into an early-exiting process must absorb EPIPE cleanly
+          epipeOk <- tryRun @Bool ([cmd|/usr/bin/true|] & withStdin bigPayload & withTimeout 5)
+          liftIO $ epipeOk `shouldBe` Right True
+
+          okTrue <- tryRun @Bool [cmd|/usr/bin/true|]
+          okFalse <- tryRun @Bool [cmd|/usr/bin/false|]
+          liftIO $ okTrue `shouldBe` Right True
+          liftIO $ okFalse `shouldBe` Right False
+
+          timedOut <- tryRun @() ([cmd|/bin/sleep 10|] & withTimeout 1)
+          liftIO $ case timedOut of
+            Left (CmdTimeout _ 1) -> pure ()
+            other -> expectationFailure ("expected CmdTimeout 1, got: " <> show other)
+
+    it "supports composable observability middlewares around localProcessRunner" $
+      withSystemTempDirectory "shell-obs-" $ \root -> do
+        eventsRef <- newIORef ([] :: [(Text, Int)])
+        let exitOf (Left (CmdFailed _ ec _ _)) = ec
+            exitOf (Left _) = -1
+            exitOf (Right o) = outExitCode o
+            auditMiddleware :: Middleware IO
+            auditMiddleware next c = do
+              res <- next c
+              modifyIORef' eventsRef (<> [(renderCmd c, exitOf res)])
+              pure res
+            runner = composeMiddleware [auditMiddleware] localProcessRunner
+        res <- runShellT runner $ do
+          a <- tryRun @Text ([cmd|/bin/echo observed-shell|] & inDir root & withTimeout 15)
+          let bigText = Text.replicate (16 * 1024) "abcdefgh"
+          b <- tryRun @Text ([cmd|/bin/cat|] & inDir root & withStdinText bigText & withTimeout 15)
+          pure (a, b == Right bigText)
+        res `shouldBe` (Right "observed-shell", True)
+        events <- readIORef eventsRef
+        events
+          `shouldBe` [ ("/bin/echo observed-shell", 0)
+                     , ("/bin/cat", 0)
+                     ]
+
+    it "supports direct MonadIO execution via Shell.Process without adding ShellT to an existing stack" $ do
+      let appSuccess :: ReaderT () (ExceptT Text IO) Text
+          appSuccess = do
+            execIOWith_ formatCmdError [cmd|/usr/bin/true|]
+            execIOWith @Text formatCmdError [cmd|/bin/echo direct-monadio|]
+          appFail :: ReaderT () (ExceptT Text IO) ()
+          appFail = execIOWith_ formatCmdError [cmd|/usr/bin/false|]
+          directCmdErr :: ExceptT CmdError IO Text
+          directCmdErr = do
+            execIO_ [cmd|/usr/bin/true|]
+            execIO @Text [cmd|/bin/echo direct-cmderr|]
+      runExceptT (runReaderT appSuccess ()) `shouldReturn` Right "direct-monadio"
+      failed <- runExceptT (runReaderT appFail ())
+      failed `shouldSatisfy` isLeft
+      runExceptT directCmdErr `shouldReturn` Right "direct-cmderr"
+      tryExecIO @Bool [cmd|/usr/bin/false|] `shouldReturn` Right False
+
+    it "preserves lexical precedence (per-command > inner scope > outer scope) across sh and custom mySh" $
+      withSystemTempDirectory "shell-scope-" $ \root -> do
+        let dirA = root </> "a"
+            dirB = root </> "b"
+        createDirectory dirA
+        createDirectory dirB
+        canonA <- canonicalizePath dirA
+        canonB <- canonicalizePath dirB
+
+        -- Real subprocess test using sh $ withCwd ... $ withDefaultEnv ...
+        res <-
+          sh $
+            withCwd canonA $
+              withDefaultEnv "SHELL_SCOPE_VAR" "outer" $
+                withDefaultTimeout 15 $ do
+                  p1 <- run @Text [cmd|/bin/pwd|]
+                  e1 <- run @Text [cmd|/bin/sh -c 'printf "%s" "$SHELL_SCOPE_VAR"'|]
+                  (p2, e2, p3, e3) <-
+                    withCwd canonB $
+                      withDefaultEnv "SHELL_SCOPE_VAR" "inner" $ do
+                        innerPwd <- run @Text [cmd|/bin/pwd|]
+                        innerEnv <- run @Text [cmd|/bin/sh -c 'printf "%s" "$SHELL_SCOPE_VAR"'|]
+                        overridePwd <- run @Text ([cmd|/bin/pwd|] & inDir canonA)
+                        overrideEnv <-
+                          run @Text
+                            ( [cmd|/bin/sh -c 'printf "%s" "$SHELL_SCOPE_VAR"'|]
+                                & withEnv "SHELL_SCOPE_VAR" "cmd"
+                            )
+                        pure (innerPwd, innerEnv, overridePwd, overrideEnv)
+                  -- Leaving inner scope restores outer cwd & env automatically
+                  p4 <- run @Text [cmd|/bin/pwd|]
+                  e4 <- run @Text [cmd|/bin/sh -c 'printf "%s" "$SHELL_SCOPE_VAR"'|]
+                  -- withDefaultUnsetEnv removes outer env while per-command withEnv can restore it
+                  (u1, u2) <-
+                    withDefaultUnsetEnv "SHELL_SCOPE_VAR" $ do
+                      unsetVal <- run @Text [cmd|/bin/sh -c 'printf "%s" "${{SHELL_SCOPE_VAR-unset}}"'|]
+                      resetVal <-
+                        run @Text
+                          ( [cmd|/bin/sh -c 'printf "%s" "${{SHELL_SCOPE_VAR-unset}}"'|]
+                              & withEnv "SHELL_SCOPE_VAR" "restored"
+                          )
+                      pure (unsetVal, resetVal)
+                  pure (p1, e1, p2, e2, p3, e3, p4, e4, u1, u2)
+        case res of
+          Left err -> expectationFailure ("sh scoped test failed: " <> show err)
+          Right (p1, e1, p2, e2, p3, e3, p4, e4, u1, u2) -> do
+            canonP1 <- canonicalizePath (Text.unpack p1)
+            canonP2 <- canonicalizePath (Text.unpack p2)
+            canonP3 <- canonicalizePath (Text.unpack p3)
+            canonP4 <- canonicalizePath (Text.unpack p4)
+            canonP1 `shouldBe` canonA
+            e1 `shouldBe` "outer"
+            canonP2 `shouldBe` canonB
+            e2 `shouldBe` "inner"
+            canonP3 `shouldBe` canonA
+            e3 `shouldBe` "cmd"
+            canonP4 `shouldBe` canonA
+            e4 `shouldBe` "outer"
+            u1 `shouldBe` "unset"
+            u2 `shouldBe` "restored"
+
+        -- Pure custom mySh (ReaderT + ExceptT + ShellT) with withSecretScope & withDefaultTimeout
+        seenRef <- newIORef ([] :: [Cmd])
+        let mySh :: ReaderT () (ExceptT Text (ShellT IO)) a -> IO (Either Text a)
+            mySh action =
+              runShellT
+                (\c -> modifyIORef' seenRef (<> [c]) >> pure (Right (okOut "ok\n")))
+                (runExceptT (runReaderT action ()))
+        customRes <-
+          mySh $
+            withCwd canonA $
+              withDefaultTimeout 30 $
+                withSecretScope $ do
+                  a <- runWith @Text formatCmdError [cmd|curl -H Bearer:tok|]
+                  b <- runWith @Text formatCmdError ([cmd|curl -H Bearer:tok2|] & withTimeout 5)
+                  pure (a, b)
+        customRes `shouldBe` Right ("ok", "ok")
+        seen <- readIORef seenRef
+        map cmdTimeoutSeconds seen `shouldBe` [Just 30, Just 5]
+        map renderCmd seen `shouldBe` ["curl <redacted>", "curl <redacted>"]
+
+  describe "combineOsPath, nested relative withCwd & Shell.FS" $ do
+    prop "combineOsPath joins relative paths associatively, overrides on absolute, and preserves non-UTF-8 bytes" $
+      \(NonUtf8LineBytes rawSeg) ->
+        let base = osFromText "/abs/repo"
+            baseSlash = osFromText "/abs/repo/"
+            rel1 = osFromText "packages"
+            rel2 = osFromText "app"
+            absOverride = osFromText "/tmp/other"
+            nonUtf8Seg = osFromRawBytes (BS.filter (/= 0x2f) rawSeg)
+         in combineOsPath base (combineOsPath rel1 rel2) === combineOsPath (combineOsPath base rel1) rel2
+              .&&. combineOsPath base rel1 === combineOsPath baseSlash rel1
+              .&&. combineOsPath base absOverride === absOverride
+              .&&. combineOsPath base (osFromText "") === base
+              .&&. combineOsPath (osFromText "") rel1 === rel1
+              .&&. combineOsPath base nonUtf8Seg === osFromRawBytes ("/abs/repo/" <> BS.filter (/= 0x2f) rawSeg)
+
+    it "resolves nested relative withCwd and relative inDir against enclosing withCwd scopes" $
+      withSystemTempDirectory "shell-relcwd-" $ \root -> do
+        let pkgDir = root </> "packages"
+            appDir = pkgDir </> "app"
+            otherDir = root </> "other"
+        createDirectory pkgDir
+        createDirectory appDir
+        createDirectory otherDir
+        canonRoot <- canonicalizePath root
+        canonApp <- canonicalizePath appDir
+        canonOther <- canonicalizePath otherDir
+
+        res <-
+          sh $
+            withCwd canonRoot $
+              withCwd "packages" $ do
+                curPkg <- currentCwd
+                pNested <- withCwd "app" (run @Text [cmd|/bin/pwd|])
+                pPerCmdRel <- run @Text ([cmd|/bin/pwd|] & inDir "app")
+                pPerCmdAbs <- run @Text ([cmd|/bin/pwd|] & inDir canonOther)
+                pScopeAbs <- withCwd canonOther (run @Text [cmd|/bin/pwd|])
+                pure (curPkg, pNested, pPerCmdRel, pPerCmdAbs, pScopeAbs)
+        case res of
+          Left err -> expectationFailure ("nested relative withCwd failed: " <> show err)
+          Right (curPkg, pNested, pPerCmdRel, pPerCmdAbs, pScopeAbs) -> do
+            curPkg `shouldBe` Just (osFromText (Text.pack (canonRoot </> "packages")))
+            canonicalizePath (Text.unpack pNested) `shouldReturn` canonApp
+            canonicalizePath (Text.unpack pPerCmdRel) `shouldReturn` canonApp
+            canonicalizePath (Text.unpack pPerCmdAbs) `shouldReturn` canonOther
+            canonicalizePath (Text.unpack pScopeAbs) `shouldReturn` canonOther
+
+    it "executes Shell.FS operations relative to active withCwd with structured FsError handling" $
+      withSystemTempDirectory "shell-fs-" $ \root -> do
+        canonRoot <- canonicalizePath root
+        -- Run FS and shell commands seamlessly together inside a single sh $ withCwd block
+        let liftFs = FS.fsWith (CmdSpawnError "fs" . FS.formatFsError)
+        res <-
+          sh $
+            withCwd canonRoot $ do
+              -- Missing file returns Left FsError via tryFs (never leaks IOException)
+              missing <- FS.tryFs (FS.readText "does-not-exist.txt")
+              liftIO $ missing `shouldSatisfy` isLeft
+
+              -- Write inside nested relative withCwd and immediately read via /bin/cat
+              (catOut, existsFile, existsDir, entries, copiedText, badUtf8Res, existsAfterRemove) <-
+                withCwd "packages/app" $ do
+                  liftFs (FS.writeText "VERSION" "1.2.3\n")
+                  catVersion <- run @Text [cmd|/bin/cat VERSION|]
+                  ef <- FS.fileExists "VERSION"
+                  ed <- FS.dirExists "."
+                  liftFs $ do
+                    FS.createDir "nested/sub"
+                    FS.copyFile "VERSION" "nested/sub/VERSION.bak"
+                    FS.writeBytes "raw.bin" (BS.pack [0xff, 0xfe, 0x00])
+                  badUtf8 <- FS.tryFs (FS.readText "raw.bin")
+                  copied <- liftFs (FS.readText "nested/sub/VERSION.bak")
+                  dirEntries <- liftFs (FS.listDir ".")
+                  liftFs $ do
+                    FS.removePath "nested"
+                    FS.removePath "never-existed"
+                  stillThere <- FS.pathExists "nested"
+                  pure (catVersion, ef, ed, dirEntries, copied, badUtf8, stillThere)
+
+              -- Verify absolute path bypasses withCwd
+              let absTarget = canonRoot </> "top.txt"
+              withCwd "packages/app" $ liftFs (FS.writeText absTarget "at-root")
+              topExists <- FS.fileExists "top.txt"
+
+              pure (catOut, existsFile, existsDir, entries, copiedText, badUtf8Res, existsAfterRemove, topExists)
+
+        case res of
+          Left err -> expectationFailure ("Shell.FS sh block failed: " <> show err)
+          Right (catOut, existsFile, existsDir, entries, copiedText, badUtf8Res, existsAfterRemove, topExists) -> do
+            catOut `shouldBe` "1.2.3"
+            existsFile `shouldBe` True
+            existsDir `shouldBe` True
+            entries `shouldBe` map osFromText ["VERSION", "nested", "raw.bin"]
+            copiedText `shouldBe` "1.2.3\n"
+            badUtf8Res `shouldSatisfy` isLeft
+            existsAfterRemove `shouldBe` False
+            topExists `shouldBe` True
+
+        -- Verify fsWith maps FsError cleanly into a custom domain error type
+        let customApp :: ExceptT Text (ShellT IO) Text
+            customApp =
+              withCwd canonRoot $
+                FS.fsWith FS.formatFsError (FS.readText "missing.txt")
+        mappedErr <- runShellT localProcessRunner (runExceptT customApp)
+        mappedErr `shouldSatisfy` isLeft
