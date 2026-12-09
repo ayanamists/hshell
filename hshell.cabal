@@ -5,7 +5,7 @@ synopsis: Monad-agnostic, xshell-inspired Haskell subprocess & scripting glue
 description:
   Compile-time @[cmd|...|]@ QuasiQuoter, platform-native 'OsString'\/'OsPath' command
   representation, composable WAI-style execution middlewares, lexically scoped virtual
-  working directories and environment defaults ('MonadShellScope'), virtual-cwd-aware
+  working directories and environment defaults ('MonadShell'), virtual-cwd-aware
   filesystem helpers ('Shell.FS'), and return-type-polymorphic output decoding ('FromResult').
 license: BSD-3-Clause
 author: ayanamists
@@ -39,6 +39,7 @@ library
     Shell.FS
     Shell.Process
     Shell.QQ
+    Shell.Tutorial
   build-depends:
     aeson >=2.1 && <2.3,
     async >=2.2 && <2.3,
@@ -46,6 +47,7 @@ library
     bytestring >=0.11 && <0.13,
     containers >=0.6 && <0.8,
     directory >=1.3.7 && <1.4,
+    exceptions >=0.10 && <0.11,
     filepath >=1.4 && <1.6,
     mtl >=2.2 && <2.4,
     os-string >=2.0 && <2.1,
@@ -69,6 +71,7 @@ test-suite hshell-tests
     bytestring,
     containers,
     directory,
+    exceptions,
     filepath,
     hshell,
     hspec >=2.11 && <3,

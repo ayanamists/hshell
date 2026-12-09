@@ -21,7 +21,11 @@ module Shell.FS (
   resolvePath,
   resolvePathOs,
 
-  -- * Existence queries (require only @MonadShellScope@ + @MonadIO@)
+  -- * Scoped temporary directories (@MonadIO@ + @MonadMask@)
+  withTempDir,
+  withTempDirOs,
+
+  -- * Existence queries (require only @MonadShell@ + @MonadIO@)
   pathExists,
   pathExistsOs,
   fileExists,
@@ -48,7 +52,9 @@ module Shell.FS (
   removePathOs,
 ) where
 
-import Control.Exception (IOException, try)
+import Control.Exception (IOException, throwIO, try)
+import Control.Monad (void)
+import Control.Monad.Catch (MonadMask, bracket)
 import Control.Monad.Except (ExceptT, MonadError (..), runExceptT)
 import Control.Monad.IO.Class (MonadIO (..))
 import Data.ByteString (ByteString)
@@ -57,10 +63,12 @@ import Data.List (sort)
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding qualified as Text
-import Shell (MonadShellScope (..))
+import GHC.Clock (getMonotonicTimeNSec)
+import Shell (MonadShell (..))
 import Shell.Cmd (OsPath, combineOsPath, osFromText, osToText, osToTextLossy)
 import System.Directory qualified as Dir
-import System.FilePath (takeDirectory)
+import System.FilePath (takeDirectory, (</>))
+import System.IO.Error (isAlreadyExistsError)
 
 -- | Structured filesystem failure carrying the operation name, resolved target path, and detail.
 data FsError = FsError
@@ -86,20 +94,53 @@ tryFs :: ExceptT FsError m a -> m (Either FsError a)
 tryFs = runExceptT
 
 -- | Resolve a 'FilePath' against the active 'Shell.withCwd' scope (absolute paths stay unchanged).
-resolvePath :: (MonadShellScope m) => FilePath -> m OsPath
+resolvePath :: (MonadShell m) => FilePath -> m OsPath
 resolvePath = resolvePathOs . osFromText . Text.pack
 
 -- | Resolve an 'OsPath' against the active 'Shell.withCwd' scope (absolute paths stay unchanged).
-resolvePathOs :: (MonadShellScope m) => OsPath -> m OsPath
+resolvePathOs :: (MonadShell m) => OsPath -> m OsPath
 resolvePathOs p = do
   mBase <- currentCwd
   pure (maybe p (`combineOsPath` p) mBase)
 
+-- | Create a unique temporary directory under the system temp directory and remove it recursively
+-- when the block exits—whether via normal return, 'ExceptT' failure, or async exception (@Ctrl-C@).
+--
+-- Mirrors @xshell::Shell::create_temp_dir@ using 'MonadMask' so it composes directly inside
+-- 'Shell.Process.sh', 'Shell.ShellT', and 'Shell.withCwd' without lifting.
+withTempDir :: (MonadIO m, MonadMask m) => String -> (FilePath -> m a) -> m a
+withTempDir prefix =
+  bracket
+    (liftIO (createUniqueTempDir prefix))
+    (\dir -> liftIO (void (try @IOException (Dir.removePathForcibly dir))))
+
+-- | Like 'withTempDir', passing the created directory as a platform-native 'OsPath'.
+withTempDirOs :: (MonadIO m, MonadMask m) => String -> (OsPath -> m a) -> m a
+withTempDirOs prefix use =
+  withTempDir prefix (use . osFromText . Text.pack)
+
+createUniqueTempDir :: String -> IO FilePath
+createUniqueTempDir prefix = do
+  base <- Dir.getTemporaryDirectory
+  seed <- getMonotonicTimeNSec
+  go base seed (0 :: Int)
+ where
+  go base seed attempt = do
+    let candidate = base </> (prefix <> show seed <> "-" <> show attempt)
+    res <- try @IOException (Dir.createDirectory candidate)
+    case res of
+      Right () -> pure candidate
+      Left err
+        | isAlreadyExistsError err && attempt < 1000 ->
+            go base seed (attempt + 1)
+        | otherwise ->
+            throwIO err
+
 -- | Check whether a file, directory, or symlink exists at the resolved path.
-pathExists :: (MonadShellScope m, MonadIO m) => FilePath -> m Bool
+pathExists :: (MonadShell m, MonadIO m) => FilePath -> m Bool
 pathExists = pathExistsOs . osFromText . Text.pack
 
-pathExistsOs :: (MonadShellScope m, MonadIO m) => OsPath -> m Bool
+pathExistsOs :: (MonadShell m, MonadIO m) => OsPath -> m Bool
 pathExistsOs raw = do
   p <- resolvePathOs raw
   case osToText p of
@@ -107,10 +148,10 @@ pathExistsOs raw = do
     Right fpTxt -> liftIO $ either (const False) id <$> try @IOException (Dir.doesPathExist (Text.unpack fpTxt))
 
 -- | Check whether a regular file exists at the resolved path.
-fileExists :: (MonadShellScope m, MonadIO m) => FilePath -> m Bool
+fileExists :: (MonadShell m, MonadIO m) => FilePath -> m Bool
 fileExists = fileExistsOs . osFromText . Text.pack
 
-fileExistsOs :: (MonadShellScope m, MonadIO m) => OsPath -> m Bool
+fileExistsOs :: (MonadShell m, MonadIO m) => OsPath -> m Bool
 fileExistsOs raw = do
   p <- resolvePathOs raw
   case osToText p of
@@ -118,10 +159,10 @@ fileExistsOs raw = do
     Right fpTxt -> liftIO $ either (const False) id <$> try @IOException (Dir.doesFileExist (Text.unpack fpTxt))
 
 -- | Check whether a directory exists at the resolved path.
-dirExists :: (MonadShellScope m, MonadIO m) => FilePath -> m Bool
+dirExists :: (MonadShell m, MonadIO m) => FilePath -> m Bool
 dirExists = dirExistsOs . osFromText . Text.pack
 
-dirExistsOs :: (MonadShellScope m, MonadIO m) => OsPath -> m Bool
+dirExistsOs :: (MonadShell m, MonadIO m) => OsPath -> m Bool
 dirExistsOs raw = do
   p <- resolvePathOs raw
   case osToText p of
@@ -129,20 +170,20 @@ dirExistsOs raw = do
     Right fpTxt -> liftIO $ either (const False) id <$> try @IOException (Dir.doesDirectoryExist (Text.unpack fpTxt))
 
 -- | Read raw bytes from a file relative to the active 'Shell.withCwd' scope.
-readBytes :: (MonadShellScope m, MonadIO m, MonadError FsError m) => FilePath -> m ByteString
+readBytes :: (MonadShell m, MonadIO m, MonadError FsError m) => FilePath -> m ByteString
 readBytes = readBytesOs . osFromText . Text.pack
 
-readBytesOs :: (MonadShellScope m, MonadIO m, MonadError FsError m) => OsPath -> m ByteString
+readBytesOs :: (MonadShell m, MonadIO m, MonadError FsError m) => OsPath -> m ByteString
 readBytesOs raw = do
   (p, fp) <- resolveForIO "readBytes" raw
   runFsIO "readBytes" p (BS.readFile fp)
 
 -- | Write raw bytes to a file relative to the active 'Shell.withCwd' scope,
 -- creating missing parent directories automatically (matching @xshell::write_file@).
-writeBytes :: (MonadShellScope m, MonadIO m, MonadError FsError m) => FilePath -> ByteString -> m ()
+writeBytes :: (MonadShell m, MonadIO m, MonadError FsError m) => FilePath -> ByteString -> m ()
 writeBytes = writeBytesOs . osFromText . Text.pack
 
-writeBytesOs :: (MonadShellScope m, MonadIO m, MonadError FsError m) => OsPath -> ByteString -> m ()
+writeBytesOs :: (MonadShell m, MonadIO m, MonadError FsError m) => OsPath -> ByteString -> m ()
 writeBytesOs raw bytes = do
   (p, fp) <- resolveForIO "writeBytes" raw
   runFsIO "writeBytes" p $ do
@@ -150,10 +191,10 @@ writeBytesOs raw bytes = do
     BS.writeFile fp bytes
 
 -- | Read strictly UTF-8 encoded 'Text' from a file relative to the active 'Shell.withCwd' scope.
-readText :: (MonadShellScope m, MonadIO m, MonadError FsError m) => FilePath -> m Text
+readText :: (MonadShell m, MonadIO m, MonadError FsError m) => FilePath -> m Text
 readText = readTextOs . osFromText . Text.pack
 
-readTextOs :: (MonadShellScope m, MonadIO m, MonadError FsError m) => OsPath -> m Text
+readTextOs :: (MonadShell m, MonadIO m, MonadError FsError m) => OsPath -> m Text
 readTextOs raw = do
   (p, fp) <- resolveForIO "readText" raw
   bytes <- runFsIO "readText" p (BS.readFile fp)
@@ -163,37 +204,37 @@ readTextOs raw = do
 
 -- | Write UTF-8 encoded 'Text' to a file relative to the active 'Shell.withCwd' scope,
 -- creating missing parent directories automatically.
-writeText :: (MonadShellScope m, MonadIO m, MonadError FsError m) => FilePath -> Text -> m ()
+writeText :: (MonadShell m, MonadIO m, MonadError FsError m) => FilePath -> Text -> m ()
 writeText = writeTextOs . osFromText . Text.pack
 
-writeTextOs :: (MonadShellScope m, MonadIO m, MonadError FsError m) => OsPath -> Text -> m ()
+writeTextOs :: (MonadShell m, MonadIO m, MonadError FsError m) => OsPath -> Text -> m ()
 writeTextOs raw txt = writeBytesOs raw (Text.encodeUtf8 txt)
 
 -- | List direct entries of a directory (sorted) relative to the active 'Shell.withCwd' scope.
-listDir :: (MonadShellScope m, MonadIO m, MonadError FsError m) => FilePath -> m [OsPath]
+listDir :: (MonadShell m, MonadIO m, MonadError FsError m) => FilePath -> m [OsPath]
 listDir = listDirOs . osFromText . Text.pack
 
-listDirOs :: (MonadShellScope m, MonadIO m, MonadError FsError m) => OsPath -> m [OsPath]
+listDirOs :: (MonadShell m, MonadIO m, MonadError FsError m) => OsPath -> m [OsPath]
 listDirOs raw = do
   (p, fp) <- resolveForIO "listDir" raw
   entries <- runFsIO "listDir" p (sort <$> Dir.listDirectory fp)
   pure (map (osFromText . Text.pack) entries)
 
 -- | Recursively create a directory (and any missing parents) relative to the active 'Shell.withCwd' scope.
-createDir :: (MonadShellScope m, MonadIO m, MonadError FsError m) => FilePath -> m ()
+createDir :: (MonadShell m, MonadIO m, MonadError FsError m) => FilePath -> m ()
 createDir = createDirOs . osFromText . Text.pack
 
-createDirOs :: (MonadShellScope m, MonadIO m, MonadError FsError m) => OsPath -> m ()
+createDirOs :: (MonadShell m, MonadIO m, MonadError FsError m) => OsPath -> m ()
 createDirOs raw = do
   (p, fp) <- resolveForIO "createDir" raw
   runFsIO "createDir" p (Dir.createDirectoryIfMissing True fp)
 
 -- | Copy a file from @src@ to @dst@ (both resolved against 'Shell.withCwd'),
 -- creating missing parent directories for @dst@.
-copyFile :: (MonadShellScope m, MonadIO m, MonadError FsError m) => FilePath -> FilePath -> m ()
+copyFile :: (MonadShell m, MonadIO m, MonadError FsError m) => FilePath -> FilePath -> m ()
 copyFile src dst = copyFileOs (osFromText (Text.pack src)) (osFromText (Text.pack dst))
 
-copyFileOs :: (MonadShellScope m, MonadIO m, MonadError FsError m) => OsPath -> OsPath -> m ()
+copyFileOs :: (MonadShell m, MonadIO m, MonadError FsError m) => OsPath -> OsPath -> m ()
 copyFileOs rawSrc rawDst = do
   (_, srcFp) <- resolveForIO "copyFile" rawSrc
   (dstP, dstFp) <- resolveForIO "copyFile" rawDst
@@ -203,15 +244,15 @@ copyFileOs rawSrc rawDst = do
 
 -- | Remove a file, symlink, or directory tree recursively relative to 'Shell.withCwd'.
 -- Succeeds as a no-op if the path does not exist (matching @xshell::remove_path@).
-removePath :: (MonadShellScope m, MonadIO m, MonadError FsError m) => FilePath -> m ()
+removePath :: (MonadShell m, MonadIO m, MonadError FsError m) => FilePath -> m ()
 removePath = removePathOs . osFromText . Text.pack
 
-removePathOs :: (MonadShellScope m, MonadIO m, MonadError FsError m) => OsPath -> m ()
+removePathOs :: (MonadShell m, MonadIO m, MonadError FsError m) => OsPath -> m ()
 removePathOs raw = do
   (p, fp) <- resolveForIO "removePath" raw
   runFsIO "removePath" p (Dir.removePathForcibly fp)
 
-resolveForIO :: (MonadShellScope m, MonadError FsError m) => Text -> OsPath -> m (OsPath, FilePath)
+resolveForIO :: (MonadShell m, MonadError FsError m) => Text -> OsPath -> m (OsPath, FilePath)
 resolveForIO op raw = do
   p <- resolvePathOs raw
   case osToText p of

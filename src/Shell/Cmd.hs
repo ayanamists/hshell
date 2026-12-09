@@ -18,6 +18,8 @@ module Shell.Cmd (
   combineOsPath,
 
   -- * Pure command data & modifiers
+  StdioConfig (..),
+  defaultStdioConfig,
   Cmd (..),
   cmd,
   cmdOs,
@@ -39,6 +41,12 @@ module Shell.Cmd (
   withMaxBytes,
   secret,
   ignoreStatus,
+  captureStdio,
+  inheritStdin,
+  inheritStdout,
+  inheritStderr,
+  inheritOutput,
+  inheritStdio,
   prependArgs,
   prependArgsOs,
   appendArgs,
@@ -165,6 +173,22 @@ combineOsPath outer inner = case coercionToPlatformTypes of
           | otherwise = bOuter <> sep <> bInner
      in coerceWith (sym co) (WindowsString (SBS.toShort combined))
 
+-- | Orthogonal standard I\/O wiring policy for local subprocess execution.
+-- Defaults to 'defaultStdioConfig' (all streams piped\/captured, safe for services and timeouts).
+data StdioConfig = StdioConfig
+  { stdioInheritStdin :: Bool
+  -- ^ Inherit parent stdin (ignored when 'cmdStdin' supplies explicit bytes).
+  , stdioInheritStdout :: Bool
+  -- ^ Stream stdout live to the terminal instead of capturing it into 'outStdout'.
+  , stdioInheritStderr :: Bool
+  -- ^ Stream stderr live to the terminal instead of capturing it into 'outStderr'.
+  }
+  deriving stock (Eq, Show)
+
+-- | Default 'StdioConfig': pipe stdin (EOF or 'cmdStdin') and capture stdout & stderr.
+defaultStdioConfig :: StdioConfig
+defaultStdioConfig = StdioConfig False False False
+
 -- | Self-contained, Monad-agnostic description of an external command invocation.
 -- Never invokes @\/bin\/sh -c@; every argument is stored as a platform-native 'OsString'
 -- and passed directly via @execve@ argv (preserving non-UTF-8 POSIX bytes losslessly).
@@ -181,6 +205,8 @@ data Cmd = Cmd
   -- ^ When 'True', 'renderCmd' and diagnostic errors redact all arguments.
   , cmdIgnoreStatus :: Bool
   -- ^ When 'True', non-zero exit codes are returned as 'Right' 'CmdOutput' rather than 'CmdFailed'.
+  , cmdStdio :: StdioConfig
+  -- ^ Standard I\/O wiring policy (defaults to 'defaultStdioConfig').
   }
   deriving stock (Eq, Show)
 
@@ -201,6 +227,7 @@ cmdOs prog args =
     , cmdMaxOutputBytes = Nothing
     , cmdSecret = False
     , cmdIgnoreStatus = False
+    , cmdStdio = defaultStdioConfig
     }
 
 -- | Lossy 'Text' projection of 'cmdProgram' for logs, diagnostics, and UTF-8 test assertions.
@@ -274,6 +301,32 @@ secret c = c{cmdSecret = True}
 -- | Treat any exit code as a normal 'CmdOutput' instead of failing with 'CmdFailed'.
 ignoreStatus :: Cmd -> Cmd
 ignoreStatus c = c{cmdIgnoreStatus = True}
+
+-- | Capture stdout and stderr into 'CmdOutput' and pipe stdin (the default).
+captureStdio :: Cmd -> Cmd
+captureStdio c = c{cmdStdio = defaultStdioConfig}
+
+-- | Inherit parent stdin (with terminal Ctrl-C delegation unless 'withStdin' supplies bytes).
+-- Composes orthogonally with 'inheritStderr' \/ 'inheritStdout' (e.g. filter CLIs or interactive pickers).
+inheritStdin :: Cmd -> Cmd
+inheritStdin c = c{cmdStdio = (cmdStdio c){stdioInheritStdin = True}}
+
+-- | Stream stdout live to the terminal instead of capturing it into 'outStdout'.
+inheritStdout :: Cmd -> Cmd
+inheritStdout c = c{cmdStdio = (cmdStdio c){stdioInheritStdout = True}}
+
+-- | Stream stderr live to the terminal while keeping stdout captured (unless 'inheritStdout' is also set).
+inheritStderr :: Cmd -> Cmd
+inheritStderr c = c{cmdStdio = (cmdStdio c){stdioInheritStderr = True}}
+
+-- | Stream both stdout and stderr live to the terminal (preserving ANSI colors and progress bars).
+inheritOutput :: Cmd -> Cmd
+inheritOutput c = c{cmdStdio = (cmdStdio c){stdioInheritStdout = True, stdioInheritStderr = True}}
+
+-- | Run interactively with inherited stdin (unless 'withStdin' is set), stdout, stderr,
+-- and terminal Ctrl-C delegation (for TTY tools like @vim@, @ssh@, @fzf@, @git add -p@).
+inheritStdio :: Cmd -> Cmd
+inheritStdio c = c{cmdStdio = StdioConfig True True True}
 
 -- | Prepend fixed flags before existing arguments (e.g. @git -c commit.gpgSign=false@).
 prependArgs :: [Text] -> Cmd -> Cmd

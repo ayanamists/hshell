@@ -2,14 +2,16 @@
 
 Monad-agnostic, `xshell`-inspired Haskell subprocess and scripting glue.
 
+> **New to `hshell`?** Read the full progressive walkthrough, best practices, and worked examples in [`Shell.Tutorial`](src/Shell/Tutorial.hs) (rendered on Hackage as `Shell.Tutorial`).
+
 ## Highlights
 
 - **Pure data + compile-time `[cmd|...|]` QuasiQuoter**: tokenizes at compile time and invokes executables directly via `execve` (never `/bin/sh -c`). Supports multi-line templates, strict single-arg `{var}` (`ToArg`), explicit spread `{var...}` (`ToArgs` for `[a]`, `Maybe a`, `NonEmpty a` with zero overlapping instances), and `{{` / `}}` literal brace escapes.
 - **Zero Monad hijacking**: the core `Cmd` / `FromResult` / `Runner` layer uses plain `Either CmdError a`. Plug into `mtl` (`ReaderT` / `ExceptT`), `effectful`, `RIO`, or pure in-memory `State` fakes for zero-IO unit tests.
 - **Lexical scoping without global `chdir`**: `withCwd`, `withDefaultEnv`, `withDefaultTimeout`, and `withSecretScope` compose cleanly across nested blocks (`per-command > inner scope > outer scope`), resolving nested relative `withCwd` paths associatively.
 - **Platform-native `OsPath` / `OsString`**: backed by `os-string >= 2.0` with lossless POSIX output decoding (`FromResult OsPath`, `[OsPath]`, `NullSeparated [OsPath]`) and fail-closed `System.Process` bridging.
-- **Virtual-`cwd`-aware `Shell.FS`**: `readText`, `writeText`, `readBytes`, `writeBytes`, `listDir`, `createDir`, `copyFile`, `removePath`, and existence queries automatically follow active `withCwd` blocks and return structured `FsError` values.
-- **Isolated local execution (`Shell.Process`)**: kept separate from `Shell` so application code cannot accidentally bypass custom observability or mock runners. Includes concurrent stdin/stdout/stderr piping, process-group timeout cleanup, `sh` / `shTrace`, and direct `MonadIO` helpers (`execIO`, `execIOWith`, `tryExecIO`).
+- **Virtual-`cwd`-aware `Shell.FS`**: `readText`, `writeText`, `readBytes`, `writeBytes`, `listDir`, `createDir`, `copyFile`, `removePath`, `withTempDir`, and existence queries automatically follow active `withCwd` blocks and return structured `FsError` values.
+- **Isolated local execution (`Shell.Process`)**: kept separate from `Shell` so application code cannot accidentally bypass custom observability or mock runners. Includes concurrent stdin/stdout/stderr piping, orthogonal live/interactive `StdioConfig` (`runLive`, `runInteractive`, `inheritStdin`/`inheritStdout`/`inheritStderr`/`inheritOutput`/`inheritStdio`), process-group timeout cleanup, `Sh` / `sh` / `shTrace`, and direct `MonadIO` helpers (`execIO`, `execIOWith`, `tryExecIO`).
 
 ## Usage
 
@@ -54,7 +56,7 @@ stageFiles repo files = do
 ```haskell
 import Shell
 
-syncBranch :: (MonadShellScope m, MonadError MyErr m) => FilePath -> Text -> m Text
+syncBranch :: (MonadShell m, MonadError MyErr m) => FilePath -> Text -> m Text
 syncBranch repo branch =
   withCwd repo $ withDefaultEnv "GIT_TERMINAL_PROMPT" "0" $ do
     runWith_ MyCmdErr [cmd|git fetch --no-tags origin {branch}|]

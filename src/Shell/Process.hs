@@ -9,6 +9,7 @@ module Shell.Process (
   localProcessRunner,
 
   -- * Concise local multi-step script entrypoints
+  Sh,
   sh,
   shTrace,
 
@@ -22,26 +23,26 @@ module Shell.Process (
 
 import Control.Concurrent.Async (concurrently)
 import Control.Exception (IOException, catch, finally, onException, throwIO, try)
-import Control.Monad (void)
+import Control.Monad (void, when)
 import Control.Monad.Except (ExceptT, MonadError (..), runExceptT)
 import Control.Monad.IO.Class (MonadIO (..))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Int (Int64)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isNothing)
 import Data.Text qualified as Text
 import Data.Text.Encoding qualified as Text
 import Data.Text.Encoding.Error (lenientDecode)
 import Shell (Runner, ShellT, runShellT, traceToStderr)
-import Shell.Cmd (Cmd (..), CmdError (..), CmdOutput (..), FromResult (..), osToText, renderCmd)
+import Shell.Cmd (Cmd (..), CmdError (..), CmdOutput (..), FromResult (..), StdioConfig (..), osToText, renderCmd)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
 import System.IO (BufferMode (NoBuffering), Handle, hClose, hSetBinaryMode, hSetBuffering)
 import System.IO.Error (isResourceVanishedError)
 import System.Process (
   CreateProcess (..),
-  StdStream (CreatePipe),
+  StdStream (CreatePipe, Inherit),
   createProcess,
   interruptProcessGroupOf,
   proc,
@@ -49,6 +50,11 @@ import System.Process (
   waitForProcess,
  )
 import System.Timeout (timeout)
+
+-- | Convenient local scripting stack: short-circuits on 'CmdError' over a local 'ShellT' 'IO'.
+-- Because this is a transparent type alias, all 'Shell.MonadShell', 'Shell.MonadMask',
+-- 'MonadError', and 'MonadIO' combinators work directly without wrapping or unwrapping.
+type Sh = ExceptT CmdError (ShellT IO)
 
 -- | Execute a multi-step shell workflow locally via 'localProcessRunner', short-circuiting
 -- on the first 'CmdError'. Composes naturally with 'Shell.withCwd', 'Shell.withDefaultEnv', etc.
@@ -59,11 +65,11 @@ import System.Timeout (timeout)
 --   run_ [cmd|git status --short|]
 --   pure sha
 -- @
-sh :: ExceptT CmdError (ShellT IO) a -> IO (Either CmdError a)
+sh :: Sh a -> IO (Either CmdError a)
 sh = runShellT localProcessRunner . runExceptT
 
 -- | Like 'sh', additionally tracing every command (@$ ...@) to 'stderr' via 'traceToStderr'.
-shTrace :: ExceptT CmdError (ShellT IO) a -> IO (Either CmdError a)
+shTrace :: Sh a -> IO (Either CmdError a)
 shTrace = runShellT (traceToStderr localProcessRunner) . runExceptT
 
 -- | Execute a command directly via 'localProcessRunner' in any @MonadIO@ + @MonadError CmdError@ stack
@@ -117,52 +123,64 @@ localProcessRunner c = do
       pure (Left (CmdSpawnError rendered ("cannot encode OsString losslessly for System.Process: " <> err)))
     Right (prog, args, dir, envDeltas) -> do
       mergedEnv <- resolveProcessEnv envDeltas
-      let baseSpec =
+      let cfg = cmdStdio c
+          inheritIn = stdioInheritStdin cfg && isNothing (cmdStdin c)
+          stdInSpec = if inheritIn then Inherit else CreatePipe
+          stdOutSpec = if stdioInheritStdout cfg then Inherit else CreatePipe
+          stdErrSpec = if stdioInheritStderr cfg then Inherit else CreatePipe
+          useGroup = not inheritIn
+          useDelegateCtlC = inheritIn
+          baseSpec =
             (proc prog args)
               { cwd = dir
               , env = mergedEnv
-              , std_in = CreatePipe
-              , std_out = CreatePipe
-              , std_err = CreatePipe
-              , create_group = True
+              , std_in = stdInSpec
+              , std_out = stdOutSpec
+              , std_err = stdErrSpec
+              , create_group = useGroup
+              , delegate_ctlc = useDelegateCtlC
               }
           maxBytes = fromMaybe (16 * 1024 * 1024) (cmdMaxOutputBytes c)
       spawned <- try @IOException (createProcess baseSpec)
       case spawned of
         Left ioErr -> pure (Left (CmdSpawnError rendered (Text.pack (show ioErr))))
-        Right (Just hIn, Just hOut, Just hErr, ph) -> do
-          let cleanupHandles = do
-                void (try @IOException (hClose hIn))
-                void (try @IOException (hClose hOut))
-                void (try @IOException (hClose hErr))
-              killGroup = do
-                void (try @IOException (interruptProcessGroupOf ph))
+        Right (mIn, mOut, mErr, ph) -> do
+          let closeMaybe Nothing = pure ()
+              closeMaybe (Just h) = void (try @IOException (hClose h))
+              cleanupHandles = do
+                closeMaybe mIn
+                closeMaybe mOut
+                closeMaybe mErr
+              killChild = do
+                when useGroup (void (try @IOException (interruptProcessGroupOf ph)))
                 void (try @IOException (terminateProcess ph))
                 void (try @IOException (waitForProcess ph))
               ignoreBrokenPipe err
                 | isResourceVanishedError err = pure ()
                 | otherwise = throwIO err
-              writeStdin = case cmdStdin c of
-                Nothing -> void (try @IOException (hClose hIn))
-                Just bytes -> do
+              writeStdin = case (mIn, cmdStdin c) of
+                (Nothing, _) -> pure ()
+                (Just hIn, Nothing) -> void (try @IOException (hClose hIn))
+                (Just hIn, Just bytes) -> do
                   hSetBinaryMode hIn True
                   hSetBuffering hIn NoBuffering
                   (BS.hPut hIn bytes `catch` ignoreBrokenPipe)
                     `finally` void (try @IOException (hClose hIn))
+              readStream = maybe (pure BS.empty) (readBounded maxBytes)
               communicate = do
                 (_, (outBytes, errBytes)) <-
                   concurrently
                     writeStdin
-                    (concurrently (readBounded maxBytes hOut) (readBounded maxBytes hErr))
+                    (concurrently (readStream mOut) (readStream mErr))
                 exitCode <- waitForProcess ph
                 pure (exitCode, outBytes, errBytes)
               runBounded = case cmdTimeoutSeconds c of
                 Nothing -> Just <$> communicate
                 Just secs -> timeout (max 1 secs * 1000000) communicate
-          outcome <- (runBounded `onException` killGroup) `finally` cleanupHandles
+          outcome <- (runBounded `onException` killChild) `finally` cleanupHandles
           case outcome of
             Nothing -> do
-              killGroup
+              killChild
               pure (Left (CmdTimeout rendered (fromMaybe 0 (cmdTimeoutSeconds c))))
             Just (ExitSuccess, outBytes, errBytes) ->
               pure (Right (CmdOutput 0 outBytes errBytes))
@@ -173,7 +191,6 @@ localProcessRunner c = do
                   let outTxt = Text.decodeUtf8With lenientDecode outBytes
                       errTxt = Text.decodeUtf8With lenientDecode errBytes
                    in pure (Left (CmdFailed rendered code outTxt errTxt))
-        Right _ -> pure (Left (CmdSpawnError rendered "missing stdio pipes from createProcess"))
 
 resolveProcessEnv :: [(String, Maybe String)] -> IO (Maybe [(String, String)])
 resolveProcessEnv [] = pure Nothing

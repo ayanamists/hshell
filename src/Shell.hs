@@ -7,12 +7,15 @@
 
 -- | Monad-agnostic, xshell-inspired Haskell subprocess glue library.
 --
+-- For a progressive walkthrough, recommended best practices, and complete
+-- worked examples, see "Shell.Tutorial".
+--
 -- = Design
 --
 -- 1. __Commands are pure data__ ('Cmd'), constructed with @[cmd|...|]@ or 'Shell.Cmd.cmd'
 --    and modified with pure functions ('inDir', 'withEnv', 'withTimeout', 'secret').
--- 2. __Zero Monad hijacking__: execution depends only on the single-method 'MonadShell'
---    interface (equivalent to @Runner m = Cmd -> m (Either CmdError CmdOutput)@).
+-- 2. __Zero Monad hijacking__: execution and lexical scoping depend only on 'MonadShell',
+--    supplied via 'ShellT' or by embedding 'ShellEnv' in your own @ReaderT@ \/ @RIO@ stack.
 -- 3. __Compile-time DWIM__: inputs expand via 'ToArg'\/'ToArgs', outputs decode via
 --    return-type polymorphism ('FromResult': @()@, 'Text', @[Text]@, 'Bool', @Maybe a@,
 --    'ByteString', 'Value', @Json a@).
@@ -47,13 +50,16 @@ module Shell (
   -- * Compile-time command QuasiQuoter
   QQ.cmd,
 
-  -- * Monad-agnostic execution interface
+  -- * Monad-agnostic execution & scoping interface
   Runner,
   Middleware,
   composeMiddleware,
   mapCmdMiddleware,
   MonadShell (..),
-  MonadShellScope (..),
+  ShellEnv (..),
+  mkShellEnv,
+  shellEnvLocalCmd,
+  shellEnvLocalCwd,
   ShellT (..),
   runShellT,
   withMiddleware,
@@ -73,18 +79,24 @@ module Shell (
   -- * DWIM execution entrypoints
   run,
   run_,
+  runLive,
+  runInteractive,
   runWith,
   runWith_,
   tryRun,
 
-  -- * Structured control-flow combinators
+  -- * Structured control-flow & resource scoping
   firstSuccess,
   firstSuccessWith,
   orElse,
   earlyReturn,
-  Managed (..),
-  managed,
-  runManaged,
+  MonadThrow,
+  MonadCatch,
+  MonadMask,
+  bracket,
+  bracket_,
+  finally,
+  onException,
 
   -- * Lightweight Aeson JSON lookup
   (?.),
@@ -100,7 +112,15 @@ module Shell (
 ) where
 
 import Control.Applicative ((<|>))
-import Control.Exception (bracket)
+import Control.Monad.Catch (
+  MonadCatch,
+  MonadMask,
+  MonadThrow,
+  bracket,
+  bracket_,
+  finally,
+  onException,
+ )
 import Control.Monad.Except (ExceptT (..), MonadError (..), catchError, mapExceptT, runExceptT, throwError)
 import Control.Monad.IO.Class (MonadIO (..))
 import Control.Monad.Reader (ReaderT (..), asks, local, mapReaderT)
@@ -141,48 +161,63 @@ composeMiddleware = foldr (.) id
 mapCmdMiddleware :: (Cmd -> Cmd) -> Middleware m
 mapCmdMiddleware f next c = next (f c)
 
--- | Minimal, single-method execution capability.
--- Implement this for your application Monad (e.g. @AppM@) or use 'ShellT' with any 'Runner'.
-class (Monad m) => MonadShell m where
-  execCmd :: Cmd -> m (Either CmdError CmdOutput)
-
-instance (MonadShell m) => MonadShell (ExceptT e m) where
-  execCmd = lift . execCmd
-
-instance (MonadShell m) => MonadShell (ReaderT r m) where
-  execCmd = lift . execCmd
-
--- | Lexical command-scoping capability for 'MonadShell' stacks.
--- Kept separate from 'MonadShell' so minimal custom Monads only need to implement 'execCmd'.
+-- | Minimal, Monad-agnostic execution and lexical scoping capability.
+-- Implement this for your application Monad (e.g. @AppM@, reusing 'ShellEnv' helpers)
+-- or use 'ShellT' with any 'Runner'.
 --
 -- Note on composition order: an outer @localCmd f1@ runs /after/ an inner @localCmd f2@
 -- and per-command modifiers on @c@ (i.e. @f1 (f2 c)@). Prefer the provided default-setting
 -- combinators ('withCwd', 'withDefaultEnv', 'withDefaultTimeout') which preserve the expected
 -- precedence: @per-command > inner scope > outer scope@.
-class (MonadShell m) => MonadShellScope m where
+class (Monad m) => MonadShell m where
+  execCmd :: Cmd -> m (Either CmdError CmdOutput)
   localCmd :: (Cmd -> Cmd) -> m a -> m a
   localCwd :: OsPath -> m a -> m a
   currentCwd :: m (Maybe OsPath)
 
-instance (MonadShellScope m) => MonadShellScope (ExceptT e m) where
+instance (MonadShell m) => MonadShell (ExceptT e m) where
+  execCmd = lift . execCmd
   localCmd f = mapExceptT (localCmd f)
   localCwd dir = mapExceptT (localCwd dir)
   currentCwd = lift currentCwd
 
-instance (MonadShellScope m) => MonadShellScope (ReaderT r m) where
+instance (MonadShell m) => MonadShell (ReaderT r m) where
+  execCmd = lift . execCmd
   localCmd f = mapReaderT (localCmd f)
   localCwd dir = mapReaderT (localCwd dir)
   currentCwd = lift currentCwd
 
+-- | Pure environment carrying a 'Runner' and optional lexically scoped virtual working directory.
+-- Embed this in your own @ReaderT AppEnv@ \/ @RIO AppEnv@ to implement 'MonadShell' without
+-- stacking 'ShellT'.
 data ShellEnv m = ShellEnv
   { shellEnvRunner :: Runner m
   , shellEnvCwd :: Maybe OsPath
   }
 
+-- | Construct a fresh 'ShellEnv' from a 'Runner' with no virtual working directory override.
+mkShellEnv :: Runner m -> ShellEnv m
+mkShellEnv runner = ShellEnv runner Nothing
+
+-- | Apply a pure command modifier inside a 'ShellEnv' (helper for implementing 'localCmd').
+shellEnvLocalCmd :: (Cmd -> Cmd) -> ShellEnv m -> ShellEnv m
+shellEnvLocalCmd f e = e{shellEnvRunner = mapCmdMiddleware f (shellEnvRunner e)}
+
+-- | Push a relative or absolute virtual working directory onto a 'ShellEnv'
+-- (helper for implementing 'localCwd' with associative relative-path resolution).
+shellEnvLocalCwd :: OsPath -> ShellEnv m -> ShellEnv m
+shellEnvLocalCwd dir e =
+  let nextCwd = maybe dir (`combineOsPath` dir) (shellEnvCwd e)
+      applyCwd c = c{cmdCwd = Just (maybe dir (combineOsPath dir) (cmdCwd c))}
+   in e
+        { shellEnvCwd = Just nextCwd
+        , shellEnvRunner = mapCmdMiddleware applyCwd (shellEnvRunner e)
+        }
+
 -- | Lightweight adapter that supplies a 'Runner' and virtual lexical cwd to any 'MonadShell'
 -- computation without forcing a custom effect stack on callers.
 newtype ShellT m a = ShellT {unShellT :: ReaderT (ShellEnv m) m a}
-  deriving newtype (Functor, Applicative, Monad, MonadIO)
+  deriving newtype (Functor, Applicative, Monad, MonadIO, MonadThrow, MonadCatch, MonadMask)
 
 instance MonadTrans ShellT where
   lift = ShellT . lift
@@ -191,22 +226,8 @@ instance (Monad m) => MonadShell (ShellT m) where
   execCmd c = ShellT $ do
     runner <- asks shellEnvRunner
     lift (runner c)
-
-instance (Monad m) => MonadShellScope (ShellT m) where
-  localCmd f (ShellT m) =
-    ShellT (local (\e -> e{shellEnvRunner = mapCmdMiddleware f (shellEnvRunner e)}) m)
-  localCwd dir (ShellT m) =
-    ShellT $
-      local
-        ( \e ->
-            let nextCwd = maybe dir (`combineOsPath` dir) (shellEnvCwd e)
-                applyCwd c = c{cmdCwd = Just (maybe dir (combineOsPath dir) (cmdCwd c))}
-             in e
-                  { shellEnvCwd = Just nextCwd
-                  , shellEnvRunner = mapCmdMiddleware applyCwd (shellEnvRunner e)
-                  }
-        )
-        m
+  localCmd f (ShellT m) = ShellT (local (shellEnvLocalCmd f) m)
+  localCwd dir (ShellT m) = ShellT (local (shellEnvLocalCwd dir) m)
   currentCwd = ShellT (asks shellEnvCwd)
 
 instance (MonadError e m) => MonadError e (ShellT m) where
@@ -216,7 +237,7 @@ instance (MonadError e m) => MonadError e (ShellT m) where
 
 -- | Run a 'ShellT' computation using the supplied 'Runner'.
 runShellT :: Runner m -> ShellT m a -> m a
-runShellT runner (ShellT m) = runReaderT m (ShellEnv runner Nothing)
+runShellT runner (ShellT m) = runReaderT m (mkShellEnv runner)
 
 -- | Temporarily wrap the active 'Runner' with a 'Middleware' for the duration of a 'ShellT' block.
 withMiddleware :: Middleware m -> ShellT m a -> ShellT m a
@@ -226,48 +247,48 @@ withMiddleware mw (ShellT (ReaderT f)) =
 -- | Set a lexically scoped virtual working directory from a 'FilePath'.
 -- Never mutates the process-global cwd; nested relative 'withCwd' and per-command relative
 -- 'inDir' resolve against enclosing 'withCwd' scopes, while absolute paths override them.
-withCwd :: (MonadShellScope m) => FilePath -> m a -> m a
+withCwd :: (MonadShell m) => FilePath -> m a -> m a
 withCwd dir = withCwdOs (osFromText (Text.pack dir))
 
 -- | Set a lexically scoped virtual working directory from a lossless 'OsPath'.
-withCwdOs :: (MonadShellScope m) => OsPath -> m a -> m a
+withCwdOs :: (MonadShell m) => OsPath -> m a -> m a
 withCwdOs = localCwd
 
 -- | Set a lexically scoped virtual working directory from 'Text'.
-withCwdText :: (MonadShellScope m) => Text -> m a -> m a
+withCwdText :: (MonadShell m) => Text -> m a -> m a
 withCwdText dir = withCwdOs (osFromText dir)
 
 -- | Prepend a lexically scoped default environment variable (inner scopes and per-command
 -- 'withEnv' \/ 'unsetEnv' override it).
-withDefaultEnv :: (MonadShellScope m) => Text -> Text -> m a -> m a
+withDefaultEnv :: (MonadShell m) => Text -> Text -> m a -> m a
 withDefaultEnv k v = withDefaultEnvOs (osFromText k) (osFromText v)
 
 -- | Prepend a lexically scoped default platform-native 'OsString' environment variable.
-withDefaultEnvOs :: (MonadShellScope m) => OsString -> OsString -> m a -> m a
+withDefaultEnvOs :: (MonadShell m) => OsString -> OsString -> m a -> m a
 withDefaultEnvOs k v = localCmd (\c -> c{cmdEnv = (k, Just v) : cmdEnv c})
 
 -- | Prepend multiple lexically scoped default environment variables.
-withDefaultEnvs :: (MonadShellScope m) => [(Text, Text)] -> m a -> m a
+withDefaultEnvs :: (MonadShell m) => [(Text, Text)] -> m a -> m a
 withDefaultEnvs pairs =
   localCmd (\c -> c{cmdEnv = [(osFromText k, Just (osFromText v)) | (k, v) <- pairs] <> cmdEnv c})
 
 -- | Prepend a lexically scoped default environment variable removal (inner scopes and
 -- per-command 'withEnv' can re-set it).
-withDefaultUnsetEnv :: (MonadShellScope m) => Text -> m a -> m a
+withDefaultUnsetEnv :: (MonadShell m) => Text -> m a -> m a
 withDefaultUnsetEnv k = localCmd (\c -> c{cmdEnv = (osFromText k, Nothing) : cmdEnv c})
 
 -- | Set a lexically scoped default timeout in seconds (inner scopes and per-command
 -- 'withTimeout' take precedence).
-withDefaultTimeout :: (MonadShellScope m) => Int -> m a -> m a
+withDefaultTimeout :: (MonadShell m) => Int -> m a -> m a
 withDefaultTimeout secs = localCmd (\c -> c{cmdTimeoutSeconds = cmdTimeoutSeconds c <|> Just secs})
 
 -- | Set a lexically scoped default stdout\/stderr capture cap in bytes.
-withDefaultMaxBytes :: (MonadShellScope m) => Int64 -> m a -> m a
+withDefaultMaxBytes :: (MonadShell m) => Int64 -> m a -> m a
 withDefaultMaxBytes bytes = localCmd (\c -> c{cmdMaxOutputBytes = cmdMaxOutputBytes c <|> Just bytes})
 
 -- | Mark every command executed within this lexical block as 'secret' (redacting arguments in
 -- 'renderCmd', traces, and error diagnostics).
-withSecretScope :: (MonadShellScope m) => m a -> m a
+withSecretScope :: (MonadShell m) => m a -> m a
 withSecretScope = localCmd secret
 
 -- | Execute a command and decode its outcome using return-type-polymorphic 'FromResult'.
@@ -282,6 +303,16 @@ run c = do
 -- | Execute a command solely for its side effect, asserting exit 0 and discarding stdout.
 run_ :: (MonadShell m, MonadError CmdError m) => Cmd -> m ()
 run_ = run
+
+-- | Execute a command while streaming its stdout and stderr live to the terminal
+-- (shorthand for @run_ . 'inheritOutput'@). Asserts exit 0.
+runLive :: (MonadShell m, MonadError CmdError m) => Cmd -> m ()
+runLive = run_ . inheritOutput
+
+-- | Execute an interactive TTY command with inherited stdin, stdout, stderr, and
+-- Ctrl-C delegation (shorthand for @run_ . 'inheritStdio'@). Asserts exit 0.
+runInteractive :: (MonadShell m, MonadError CmdError m) => Cmd -> m ()
+runInteractive = run_ . inheritStdio
 
 -- | Execute a command in a Monad with a custom domain error type @e@.
 runWith :: forall a e m. (MonadShell m, MonadError e m, FromResult a) => (CmdError -> e) -> Cmd -> m a
@@ -324,31 +355,6 @@ orElse primary fallback = catchError primary (const fallback)
 -- | Flat early-return block: @throwError value@ exits the block immediately with @value@.
 earlyReturn :: (Monad m) => ExceptT r m r -> m r
 earlyReturn m = either id id <$> runExceptT m
-
--- | Flat, RAII-style resource scoping in 'IO'. Desugars sequential @do@ bindings into
--- nested async-exception-safe 'bracket' calls released in strict LIFO order.
-newtype Managed a = Managed {withManaged :: forall r. (a -> IO r) -> IO r}
-
-instance Functor Managed where
-  fmap f (Managed k) = Managed (\use -> k (use . f))
-
-instance Applicative Managed where
-  pure x = Managed ($ x)
-  Managed kf <*> Managed ka = Managed (\use -> kf (\f -> ka (use . f)))
-
-instance Monad Managed where
-  Managed k >>= f = Managed (\use -> k (\a -> withManaged (f a) use))
-
-instance MonadIO Managed where
-  liftIO io = Managed (io >>=)
-
--- | Acquire a resource whose cleanup runs automatically when the enclosing 'runManaged' exits.
-managed :: IO a -> (a -> IO ()) -> Managed a
-managed acquire release = Managed (bracket acquire release)
-
--- | Execute a 'Managed' scope, releasing all acquired resources in reverse acquisition order.
-runManaged :: Managed a -> IO a
-runManaged (Managed k) = k pure
 
 -- ---------------------------------------------------------------------------
 -- Lightweight JSON field lookup

@@ -6,17 +6,18 @@
 module ShellSpec (spec) where
 
 import Control.Exception (SomeException, try)
-import Control.Monad (forM_, when)
-import Control.Monad.IO.Class (liftIO)
+import Control.Monad (void, when)
+import Control.Monad.Catch.Pure (runCatchT)
+import Control.Monad.IO.Class (MonadIO, liftIO)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Except (ExceptT, runExceptT, throwE)
-import Control.Monad.Trans.Reader (ReaderT, runReaderT)
-import Control.Monad.Trans.State.Strict (State, get, modify', runState)
+import Control.Monad.Trans.Reader (ReaderT, asks, local, runReaderT)
+import Control.Monad.Trans.State.Strict (State, modify', runState)
 import Data.Aeson (Value, encode, object, (.=))
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
 import Data.Either (isLeft, isRight)
-import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
@@ -27,7 +28,7 @@ import Data.Word (Word8)
 import Shell
 import Shell.FS qualified as FS
 import Shell.Process (execIO, execIO_, execIOWith, execIOWith_, localProcessRunner, sh, tryExecIO)
-import System.Directory (canonicalizePath, createDirectory)
+import System.Directory (canonicalizePath, createDirectory, doesDirectoryExist)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Hspec
@@ -35,23 +36,25 @@ import Test.Hspec.QuickCheck (prop)
 import Test.QuickCheck
 
 -- ---------------------------------------------------------------------------
--- Pure zero-IO MonadShell instance (proves Monad-agnosticism!)
+-- Pure zero-IO custom MonadShell embedding ShellEnv directly (no ShellT!)
 -- ---------------------------------------------------------------------------
 
 newtype PureShell a = PureShell
-  (State ([Cmd], Cmd -> Either CmdError CmdOutput) a)
+  (ReaderT (ShellEnv (State [Cmd])) (State [Cmd]) a)
   deriving newtype (Functor, Applicative, Monad)
 
 instance MonadShell PureShell where
   execCmd c = PureShell $ do
-    (seen, fn) <- get
-    modify' (const (seen <> [c], fn))
-    pure (fn c)
+    runner <- asks shellEnvRunner
+    lift (runner c)
+  localCmd f (PureShell m) = PureShell (local (shellEnvLocalCmd f) m)
+  localCwd dir (PureShell m) = PureShell (local (shellEnvLocalCwd dir) m)
+  currentCwd = PureShell (asks shellEnvCwd)
 
 runPureShell :: (Cmd -> Either CmdError CmdOutput) -> PureShell a -> (a, [Cmd])
-runPureShell fn (PureShell st) =
-  let (res, (seen, _)) = runState st ([], fn)
-   in (res, seen)
+runPureShell fn (PureShell m) =
+  let runner c = modify' (<> [c]) >> pure (fn c)
+   in runState (runReaderT m (mkShellEnv runner)) []
 
 -- ---------------------------------------------------------------------------
 -- QuickCheck generators
@@ -290,7 +293,7 @@ line2'
       (val ?. "ok" >>= asBool) `shouldBe` Just True
       (val ?. "missing" >>= asText) `shouldBe` Nothing
 
-  describe "Control-flow combinators (firstSuccess, earlyReturn, Managed)" $ do
+  describe "Control-flow & resource scoping (firstSuccess, earlyReturn, MonadMask)" $ do
     prop "firstSuccess short-circuits on the first Right and preserves exact error order when all fail" $
       \(steps :: [Either Int String]) ->
         let numbered = zip [0 :: Int ..] steps
@@ -321,43 +324,91 @@ line2'
               then res === val .&&. trace === ["before"]
               else res === (val + 1) .&&. trace === ["before", "after"]
 
-    prop "Managed releases resources in strict LIFO order on normal exit and mid-block exception" $
+    prop "bracket on ExceptT + ShellT releases in strict LIFO order on Right, Left, and IO exception" $
       \(NonNegative rawN) (NonNegative rawFailAt) -> ioProperty $ do
-        let n = (rawN `mod` 10) + 1
-            failAfter = rawFailAt `mod` (n + 1)
-        releasedNormal <- newIORef ([] :: [Int])
-        runManaged $
-          forM_ [1 .. n] $ \i ->
-            managed (pure i) (\k -> modifyIORef' releasedNormal (<> [k]))
-        gotNormal <- readIORef releasedNormal
+        let n = (rawN `mod` 8) + 1
+            failAt = rawFailAt `mod` (n + 1)
+            nest :: (MonadIO m, MonadMask m) => IORef [Int] -> (Int -> m ()) -> Int -> m ()
+            nest ref onStep i
+              | i > n = pure ()
+              | otherwise =
+                  bracket
+                    (pure i)
+                    (\k -> liftIO (modifyIORef' ref (<> [k])))
+                    (\k -> onStep k >> nest ref onStep (i + 1))
 
-        releasedErr <- newIORef ([] :: [Int])
+        relNormal <- newIORef ([] :: [Int])
+        resNormal <- sh (nest relNormal (const (pure ())) 1)
+        gotNormal <- readIORef relNormal
+
+        relLeft <- newIORef ([] :: [Int])
+        resLeft <-
+          sh $
+            nest
+              relLeft
+              (\k -> when (k == failAt) (throwE (CmdFailed "step" 1 "" "")))
+              1
+        gotLeft <- readIORef relLeft
+
+        relEx <- newIORef ([] :: [Int])
         _ <- try @SomeException $
-          runManaged $ do
-            forM_ [1 .. n] $ \i -> do
-              _ <- managed (pure i) (\k -> modifyIORef' releasedErr (<> [k]))
-              when (i == failAfter) (liftIO (ioError (userError "boom")))
-        gotErr <- readIORef releasedErr
-        let expectedErr = if failAfter == 0 then reverse [1 .. n] else reverse [1 .. failAfter]
-        pure (gotNormal === reverse [1 .. n] .&&. gotErr === expectedErr)
+          sh $
+            nest
+              relEx
+              (\k -> when (k == failAt) (liftIO (ioError (userError "boom"))))
+              1
+        gotEx <- readIORef relEx
+
+        let expectedFail = if failAt == 0 then reverse [1 .. n] else reverse [1 .. failAt]
+        pure $
+          resNormal === Right ()
+            .&&. gotNormal === reverse [1 .. n]
+            .&&. (if failAt == 0 then resLeft === Right () else isLeft resLeft === True)
+            .&&. gotLeft === expectedFail
+            .&&. gotEx === expectedFail
+
+    it "supports bracket cleanup inside withCwd in a pure zero-IO CatchT (State [Cmd]) stack" $ do
+      let fakeRunner c = do
+            lift (modify' (<> [c]))
+            pure $ case cmdArgsLossy c of
+              ["fail-step"] -> Left (CmdFailed (renderCmd c) 1 "" "")
+              _ -> Right (okOut "ok\n")
+          workflow =
+            withCwd "/repo" $
+              bracket
+                (run_ [cmd|tool acquire|])
+                (\() -> void (tryRun @() [cmd|tool release|]))
+                (\() -> run_ [cmd|tool fail-step|])
+          (outerRes, seen) = runState (runCatchT (runShellT fakeRunner (runExceptT workflow))) []
+      case outerRes of
+        Right (Left (CmdFailed _ 1 _ _)) -> pure ()
+        other -> expectationFailure ("expected Right (Left CmdFailed), got: " <> show other)
+      map cmdArgsLossy seen `shouldBe` [["acquire"], ["fail-step"], ["release"]]
+      map cmdCwd seen `shouldBe` replicate 3 (Just (osFromText "/repo"))
 
   describe "Monad-agnostic execution, middleware examples & real runners" $ do
-    it "runs a MonadShell workflow in a pure zero-IO State Monad" $ do
-      let workflow :: (MonadShell m) => Text -> m (Either CmdError (Text, Bool))
-          workflow ref = runExceptT $ do
-            sha <- runWith id [cmd|git rev-parse {ref}|]
-            ok <- runWith id [cmd|git merge-base --is-ancestor {sha} HEAD|]
-            pure (sha, ok)
+    it "runs a scoped MonadShell workflow in a custom zero-IO ReaderT embedding ShellEnv (no ShellT)" $ do
+      let workflow :: (MonadShell m) => Text -> m (Either CmdError (Text, Bool, Maybe OsPath))
+          workflow ref = runExceptT $
+            withCwd "/repo" $
+              withCwd "packages" $
+                withDefaultEnv "GIT_TERMINAL_PROMPT" "0" $ do
+                  cwdNow <- currentCwd
+                  sha <- runWith id [cmd|git rev-parse {ref}|]
+                  ok <- runWith id [cmd|git merge-base --is-ancestor {sha} HEAD|]
+                  pure (sha, ok, cwdNow)
           fake c
             | cmdArgsLossy c == ["rev-parse", "main"] = Right (okOut "abc123\n")
             | cmdArgsLossy c == ["merge-base", "--is-ancestor", "abc123", "HEAD"] = Left (CmdFailed (renderCmd c) 1 "" "")
             | otherwise = Left (CmdSpawnError (renderCmd c) "unexpected")
           (res, seen) = runPureShell fake (workflow "main")
-      res `shouldBe` Right ("abc123", False)
+      res `shouldBe` Right ("abc123", False, Just (osFromText "/repo/packages"))
       map cmdArgsLossy seen
         `shouldBe` [ ["rev-parse", "main"]
                    , ["merge-base", "--is-ancestor", "abc123", "HEAD"]
                    ]
+      map cmdCwd seen `shouldBe` replicate 2 (Just (osFromText "/repo/packages"))
+      map cmdEnvLossy seen `shouldBe` replicate 2 [("GIT_TERMINAL_PROMPT", Just "0")]
 
     it "demonstrates set -x traceMiddleware with automatic secret redaction" $ do
       logged <- newIORef ([] :: [Text])
@@ -440,6 +491,53 @@ line2'
           liftIO $ case timedOut of
             Left (CmdTimeout _ 1) -> pure ()
             other -> expectationFailure ("expected CmdTimeout 1, got: " <> show other)
+
+    it "supports orthogonal StdioConfig modifiers, runLive, and runInteractive (pure & real subprocesses)" $
+      withSystemTempDirectory "shell-stdio-" $ \tmpDir -> do
+        -- Pure verification of orthogonal composition: runLive, runInteractive, inheritStdin/Stdout/Stderr
+        let pureWorkflow :: (MonadShell m) => m (Either CmdError ())
+            pureWorkflow = runExceptT $ do
+              run_ [cmd|step0|]
+              runLive [cmd|step1|]
+              runInteractive [cmd|step2|]
+              run_ ([cmd|step3|] & inheritStdin & inheritStderr)
+              run_ ([cmd|step4|] & inheritStdout)
+              run_ ([cmd|step5|] & inheritOutput & captureStdio)
+            (pureRes, pureSeen) = runPureShell (\_ -> Right (okOut "")) pureWorkflow
+        pureRes `shouldBe` Right ()
+        map cmdStdio pureSeen
+          `shouldBe` [ defaultStdioConfig
+                     , StdioConfig False True True
+                     , StdioConfig True True True
+                     , StdioConfig True False True
+                     , StdioConfig False True False
+                     , defaultStdioConfig
+                     ]
+
+        -- Real subprocesses: inheritStderr and inheritStdin & inheritStderr capture stdout cleanly
+        let outFile = tmpDir </> "live-stdin.txt"
+            ttyFile = tmpDir </> "tty-stdin.txt"
+        res <- sh $ do
+          outStderr <- run @CmdOutput ([cmd|/bin/sh -c 'printf "captured-out"'|] & inheritStderr)
+          outPicker <- run @CmdOutput ([cmd|/bin/sh -c 'printf "picked-out"'|] & inheritStdin & inheritStderr)
+          runLive [cmd|/usr/bin/true|]
+          runLive ([cmd|/bin/sh -c 'cat > "$1"' _ {outFile}|] & withStdinText "from-live-stdin")
+          runInteractive [cmd|/usr/bin/true|]
+          runInteractive ([cmd|/bin/sh -c 'cat > "$1"' _ {ttyFile}|] & withStdinText "from-tty-stdin")
+          pure (outStderr, outPicker)
+        res `shouldBe` Right (CmdOutput 0 "captured-out" BS.empty, CmdOutput 0 "picked-out" BS.empty)
+        BS.readFile outFile `shouldReturn` "from-live-stdin"
+        BS.readFile ttyFile `shouldReturn` "from-tty-stdin"
+
+        -- Non-zero exit and timeout still work cleanly in InheritOutput and InheritStdio
+        liveFail <- sh (runLive [cmd|/usr/bin/false|])
+        liveFail `shouldSatisfy` isLeft
+        ttyFail <- sh (runInteractive [cmd|/usr/bin/false|])
+        ttyFail `shouldSatisfy` isLeft
+        ttyTimeout <- sh (runInteractive ([cmd|/bin/sleep 10|] & withTimeout 1))
+        case ttyTimeout of
+          Left (CmdTimeout _ 1) -> pure ()
+          other -> expectationFailure ("expected CmdTimeout 1 for inheritStdio, got: " <> show other)
 
     it "supports composable observability middlewares around localProcessRunner" $
       withSystemTempDirectory "shell-obs-" $ \root -> do
@@ -668,3 +766,38 @@ line2'
                 FS.fsWith FS.formatFsError (FS.readText "missing.txt")
         mappedErr <- runShellT localProcessRunner (runExceptT customApp)
         mappedErr `shouldSatisfy` isLeft
+
+    it "creates and cleans up temporary directories with Shell.FS.withTempDir on normal exit, CmdError, and IO exception" $ do
+      let liftFs = FS.fsWith (CmdSpawnError "fs" . FS.formatFsError)
+
+      -- Normal exit: dir exists inside block, removed after block
+      dirRef1 <- newIORef ("" :: FilePath)
+      res1 <- sh $ FS.withTempDir "hshell-test-" $ \tmpDir -> do
+        liftIO (writeIORef dirRef1 tmpDir)
+        withCwd tmpDir $ do
+          liftFs (FS.writeText "nested/hello.txt" "world")
+          run @Text [cmd|/bin/cat nested/hello.txt|]
+      res1 `shouldBe` Right "world"
+      d1 <- readIORef dirRef1
+      doesDirectoryExist d1 `shouldReturn` False
+
+      -- ExceptT CmdError short-circuit: still cleans up temp dir
+      dirRef2 <- newIORef ("" :: FilePath)
+      res2 <- sh $ FS.withTempDirOs "hshell-fail-" $ \tmpOs -> do
+        liftIO (writeIORef dirRef2 (Text.unpack (osToTextLossy tmpOs)))
+        withCwdOs tmpOs $ do
+          liftFs (FS.writeText "marker.txt" "x")
+          run_ [cmd|/usr/bin/false|]
+      res2 `shouldSatisfy` isLeft
+      d2 <- readIORef dirRef2
+      doesDirectoryExist d2 `shouldReturn` False
+
+      -- Synchronous IO exception: still cleans up temp dir
+      dirRef3 <- newIORef ("" :: FilePath)
+      exRes <- try @SomeException $
+        sh $ FS.withTempDir "hshell-ex-" $ \tmpDir -> do
+          liftIO (writeIORef dirRef3 tmpDir)
+          liftIO (ioError (userError "abort") :: IO ())
+      exRes `shouldSatisfy` isLeft
+      d3 <- readIORef dirRef3
+      doesDirectoryExist d3 `shouldReturn` False
