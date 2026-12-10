@@ -6,7 +6,7 @@
 module ShellSpec (spec) where
 
 import Control.Applicative ((<|>))
-import Control.Exception (SomeException, try)
+import Control.Exception (IOException, SomeException, try)
 import Control.Monad (void, when)
 import Control.Monad.Catch.Pure (runCatchT)
 import Control.Monad.IO.Class (MonadIO, liftIO)
@@ -28,6 +28,8 @@ import Data.Text qualified as Text
 import Data.Text.Encoding qualified as Text
 import Data.Type.Coercion (coerceWith, sym)
 import Data.Word (Word8)
+import GHC.Foreign qualified as Foreign
+import GHC.IO.Encoding (getForeignEncoding)
 import Shell
 import Shell.FS qualified as FS
 import Shell.Process (execIO, execIO_, execIOWith, execIOWith_, localProcessRunner, sh, tryExecIO)
@@ -194,6 +196,11 @@ line2'
                    , "--message"
                    , "line1\nline2"
                    ]
+      lexTemplate "echo 'line1\r\nline2'"
+        `shouldBe` Right
+          [ CompoundToken [LitPart "echo"]
+          , CompoundToken [LitPart "line1\nline2"]
+          ]
 
     it "supports dynamic program names via ToArg" $ do
       let bin = "/usr/bin/env" :: FilePath
@@ -417,10 +424,12 @@ line2'
           cDefault = applyShellScope s1 [cmd|git status|]
           cRelDir = applyShellScope s1 ([cmd|git status|] & inDir "app" & withTimeout 5)
           cAbsDir = applyShellScope s1 ([cmd|git status|] & inDir "/tmp/other")
-      shellScopeCwd s1 `shouldBe` Just (osFromText "/repo/packages")
-      cmdCwd cDefault `shouldBe` Just (osFromText "/repo/packages")
+      let repoPackages = combineOsPath (osFromText "/repo") (osFromText "packages")
+          repoPackagesApp = combineOsPath repoPackages (osFromText "app")
+      shellScopeCwd s1 `shouldBe` Just repoPackages
+      cmdCwd cDefault `shouldBe` Just repoPackages
       cmdTimeoutSeconds cDefault `shouldBe` Just 15
-      cmdCwd cRelDir `shouldBe` Just (osFromText "/repo/packages/app")
+      cmdCwd cRelDir `shouldBe` Just repoPackagesApp
       cmdTimeoutSeconds cRelDir `shouldBe` Just 5
       cmdCwd cAbsDir `shouldBe` Just (osFromText "/tmp/other")
 
@@ -439,12 +448,13 @@ line2'
             | cmdArgsLossy c == ["merge-base", "--is-ancestor", "abc123", "HEAD"] = Left (CmdFailed (renderCmd c) 1 "" "")
             | otherwise = Left (CmdSpawnError (renderCmd c) "unexpected")
           (res, seen) = runPureShell fake (workflow "main")
-      res `shouldBe` Right ("abc123", False, Just (osFromText "/repo/packages"))
+          repoPackages = combineOsPath (osFromText "/repo") (osFromText "packages")
+      res `shouldBe` Right ("abc123", False, Just repoPackages)
       map cmdArgsLossy seen
         `shouldBe` [ ["rev-parse", "main"]
                    , ["merge-base", "--is-ancestor", "abc123", "HEAD"]
                    ]
-      map cmdCwd seen `shouldBe` replicate 2 (Just (osFromText "/repo/packages"))
+      map cmdCwd seen `shouldBe` replicate 2 (Just repoPackages)
       map cmdEnvLossy seen `shouldBe` replicate 2 [("GIT_TERMINAL_PROMPT", Just "0")]
 
     it "demonstrates set -x traceMiddleware with automatic secret redaction" $ do
@@ -908,43 +918,86 @@ line2'
         crlfLines <- tryRun @[Text] [cmd|{exe} __hshell_child__ emit-raw crlf-lines|]
         liftIO $ crlfLines `shouldBe` Right ["one", "two", "three"]
 
-    it "fails closed on invalid platform OsString inputs (non-UTF-8 on POSIX, lone UTF-16 surrogate on Windows)" $ do
+    it "handles invalid platform OsString and NUL inputs safely (POSIX & Windows)" $ do
       exe <- getExecutablePath
       let badOs = mkInvalidPlatformOs
+          nulOs = osFromText "foo\0bar"
       osToText badOs `shouldSatisfy` isLeft
       osToTextLossy badOs `shouldSatisfy` Text.isInfixOf "\xfffd"
 
       runShellT localProcessRunner $ do
+        -- Argv rejects invalid platform OsString (non-UTF-8 on POSIX, lone UTF-16 surrogate on Windows)
         rejArg <- tryRun @() [cmd|{exe} __hshell_child__ echo {badOs}|]
-        rejCwd <- tryRun @() ([cmd|{exe} __hshell_child__ pwd|] & inDirOs badOs)
-        rejEnv <- tryRun @() ([cmd|{exe} __hshell_child__ env BAD|] & withEnvOs (osFromText "BAD") badOs)
-        rejFs <- FS.tryFs (FS.readBytesOs badOs)
-        liftIO $ do
-          case rejArg of
-            Left (CmdSpawnError _ _) -> pure ()
-            other -> expectationFailure ("expected CmdSpawnError for invalid OsString arg, got: " <> show other)
-          case rejCwd of
-            Left (CmdSpawnError _ _) -> pure ()
-            other -> expectationFailure ("expected CmdSpawnError for invalid OsPath cwd, got: " <> show other)
-          case rejEnv of
-            Left (CmdSpawnError _ _) -> pure ()
-            other -> expectationFailure ("expected CmdSpawnError for invalid OsString env, got: " <> show other)
-          rejFs `shouldSatisfy` isLeft
+        liftIO $ case rejArg of
+          Left (CmdSpawnError _ _) -> pure ()
+          other -> expectationFailure ("expected CmdSpawnError for invalid OsString arg, got: " <> show other)
 
-    it "round-trips Unicode (CJK) paths, env, and files across platforms" $
+        -- Embedded NUL fails closed everywhere (arg, cwd, env, Shell.FS)
+        rejNulArg <- tryRun @() [cmd|{exe} __hshell_child__ echo {nulOs}|]
+        rejNulCwd <- tryRun @() ([cmd|{exe} __hshell_child__ pwd|] & inDirOs nulOs)
+        rejNulEnv <- tryRun @() ([cmd|{exe} __hshell_child__ env BAD|] & withEnvOs (osFromText "BAD") nulOs)
+        rejNulFs <- FS.tryFs (FS.readBytesOs nulOs)
+        liftIO $ do
+          rejNulArg `shouldSatisfy` isLeft
+          rejNulCwd `shouldSatisfy` isLeft
+          rejNulEnv `shouldSatisfy` isLeft
+          rejNulFs `shouldSatisfy` isLeft
+
+        if Info.os == "mingw32"
+          then do
+            -- Windows: lone UTF-16 surrogate fails closed on cwd, env, and Shell.FS
+            rejCwd <- tryRun @() ([cmd|{exe} __hshell_child__ pwd|] & inDirOs badOs)
+            rejEnv <- tryRun @() ([cmd|{exe} __hshell_child__ env BAD|] & withEnvOs (osFromText "BAD") badOs)
+            rejFs <- FS.tryFs (FS.readBytesOs badOs)
+            liftIO $ do
+              case rejCwd of
+                Left (CmdSpawnError _ _) -> pure ()
+                other -> expectationFailure ("expected CmdSpawnError for lone surrogate cwd, got: " <> show other)
+              case rejEnv of
+                Left (CmdSpawnError _ _) -> pure ()
+                other -> expectationFailure ("expected CmdSpawnError for lone surrogate env, got: " <> show other)
+              rejFs `shouldSatisfy` isLeft
+          else do
+            -- POSIX: env round-trips raw non-UTF-8 bytes losslessly via GHC's filesystem encoding
+            rawEnv <- tryRun @BS.ByteString ([cmd|{exe} __hshell_child__ env BAD|] & withEnvOs (osFromText "BAD") badOs)
+            liftIO $ rawEnv `shouldBe` Right (BS.pack [0x66, 0x6f, 0x6f, 0xff, 0xfe])
+
+    it "round-trips Unicode (CJK) paths, env, and files across platforms (and fails closed for non-ASCII argv under LC_ALL=C)" $
       withSystemTempDirectory "shell-unicode-" $ \root -> do
         exe <- getExecutablePath
         let liftFs = FS.fsWith (CmdSpawnError "fs" . FS.formatFsError)
+        -- Shell.FS, withCwd, and withEnv work with Unicode (CJK) even under Linux LC_ALL=C!
         res <- sh $ withCwd root $ do
           liftFs (FS.writeText "中文目录/测试.txt" "你好世界\n")
           withCwd "中文目录" $ do
             fromFs <- liftFs (FS.readText "测试.txt")
-            fromProc <- run @Text [cmd|{exe} __hshell_child__ cat-file 测试.txt|]
             fromEnv <- run @Text ([cmd|{exe} __hshell_child__ env GREETING|] & withEnv "GREETING" "你好")
-            pure (fromFs, fromProc, fromEnv)
-        res `shouldBe` Right ("你好世界\n", "你好世界", "你好")
+            pure (fromFs, fromEnv)
+        res `shouldBe` Right ("你好世界\n", "你好")
 
-    it "captures real on-disk non-UTF-8 Linux filenames losslessly via find -print0 and fails closed on re-spawn" $
+        -- Subprocess argv encoding: succeeds when active foreign encoding supports UTF-8 (or on Windows),
+        -- and fails closed with CmdSpawnError under ASCII foreign encoding (e.g. Linux LC_ALL=C).
+        canEncodeUtf8Arg <-
+          if Info.os == "mingw32"
+            then pure True
+            else do
+              enc <- getForeignEncoding
+              r <- try @IOException (Foreign.withCString enc "测试.txt" BS.packCString)
+              pure (r == Right (Text.encodeUtf8 "测试.txt"))
+        procRes <-
+          sh $
+            withCwd root $
+              withCwd "中文目录" $
+                run @Text [cmd|{exe} __hshell_child__ cat-file 测试.txt|]
+        if canEncodeUtf8Arg
+          then procRes `shouldBe` Right "你好世界"
+          else case procRes of
+            Left (CmdSpawnError _ detail) ->
+              detail `shouldSatisfy` Text.isInfixOf "foreign encoding"
+            other ->
+              expectationFailure ("expected CmdSpawnError under ASCII foreign encoding, got: " <> show other)
+
+    it "captures real on-disk non-UTF-8 Linux filenames losslessly via find -print0, reads them via Shell.FS, and fails closed on argv re-spawn" $
       when (Info.os /= "mingw32") $
         withSystemTempDirectory "shell-linux-nonutf8-" $ \root -> do
           exe <- getExecutablePath
@@ -956,7 +1009,8 @@ line2'
               -- On Linux (ext4/tmpfs), the raw non-UTF-8 file exists on disk!
               runShellT localProcessRunner $ do
                 found <- tryRun @(NullSeparated [OsPath]) [cmd|find {root} -mindepth 1 -maxdepth 1 -print0|]
-                let expectedOs = osFromRawBytes (Text.encodeUtf8 (Text.pack root) <> "/bad_\xff\xfe.txt")
+                let expectedName = osFromRawBytes "bad_\xff\xfe.txt"
+                    expectedOs = osFromRawBytes (Text.encodeUtf8 (Text.pack root) <> "/bad_\xff\xfe.txt")
                 liftIO $ found `shouldBe` Right (NullSeparated [expectedOs])
 
                 badText <- tryRun @Text [cmd|find {root} -mindepth 1 -maxdepth 1 -print0|]
@@ -964,14 +1018,21 @@ line2'
                   Left (CmdDecodeError _ _) -> pure ()
                   other -> expectationFailure ("expected CmdDecodeError on non-UTF-8 filename, got: " <> show other)
 
-                -- Passing captured non-UTF-8 OsPath back into System.Process or Shell.FS fails closed
-                rejSpawn <- tryRun @() [cmd|{exe} __hshell_child__ echo {expectedOs}|]
-                rejFs <- FS.tryFs (FS.readBytesOs expectedOs)
+                -- Shell.FS reads, queries, and lists real on-disk non-UTF-8 Linux files losslessly
+                -- (even under LC_ALL=C)!
+                exists <- FS.fileExistsOs expectedOs
+                bytes <- FS.tryFs (FS.readBytesOs expectedOs)
+                entries <- FS.tryFs (FS.listDirOs (osFromText (Text.pack root)))
                 liftIO $ do
-                  case rejSpawn of
-                    Left (CmdSpawnError _ _) -> pure ()
-                    other -> expectationFailure ("expected CmdSpawnError when spawning non-UTF-8 OsPath, got: " <> show other)
-                  rejFs `shouldSatisfy` isLeft
+                  exists `shouldBe` True
+                  bytes `shouldBe` Right "ok"
+                  entries `shouldBe` Right [expectedName]
+
+                -- Passing captured non-UTF-8 OsPath back into System.Process argv still fails closed
+                rejSpawn <- tryRun @() [cmd|{exe} __hshell_child__ echo {expectedOs}|]
+                liftIO $ case rejSpawn of
+                  Left (CmdSpawnError _ _) -> pure ()
+                  other -> expectationFailure ("expected CmdSpawnError when spawning non-UTF-8 OsPath, got: " <> show other)
             Right False ->
               -- macOS APFS rejects invalid UTF-8 filenames at the kernel level (EILSEQ);
               -- on Linux this MUST NOT fail.

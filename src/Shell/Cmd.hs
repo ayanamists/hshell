@@ -586,6 +586,7 @@ data LexError
 
 -- | Tokenize a @[cmd|...|]@ template string into argv slots.
 --
+-- * Source-level @CRLF@ (@\\r\\n@) line endings are normalized to @LF@ (@\\n@) so multi-line templates behave identically across platforms.
 -- * Whitespace outside quotes separates tokens.
 -- * @\'...\'@ preserves whitespace and backslashes literally while allowing @{var}@, @{{@, @}}@.
 -- * @\"...\"@ preserves whitespace, supports @\\\"@ and @\\\\@, and allows @{var}@, @{{@, @}}@.
@@ -594,9 +595,12 @@ data LexError
 -- * Every other token produces 'CompoundToken' (1 argument via 'ToArg').
 lexTemplate :: String -> Either LexError [TemplateToken]
 lexTemplate input = do
-  tokens <- go (dropWhile isSpace input)
+  tokens <- go (dropWhile isSpace (normalizeCRLF input))
   if null tokens then Left EmptyTemplate else Right tokens
  where
+  normalizeCRLF [] = []
+  normalizeCRLF ('\r' : '\n' : rest) = '\n' : normalizeCRLF rest
+  normalizeCRLF (c : rest) = c : normalizeCRLF rest
   go [] = Right []
   go s = do
     (tok, rest) <- lexToken s

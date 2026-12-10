@@ -23,26 +23,34 @@ module Shell.Process (
 ) where
 
 import Control.Concurrent.Async (concurrently)
-import Control.Exception (IOException, catch, finally, onException, throwIO, try)
+import Control.Exception (IOException, SomeException, catch, finally, onException, throwIO, try)
 import Control.Monad (void, when)
 import Control.Monad.Except (ExceptT, MonadError (..), runExceptT)
 import Control.Monad.IO.Class (MonadIO (..))
+import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
+import Data.ByteString.Short qualified as SBS
 import Data.Char (toUpper)
 import Data.Int (Int64)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isNothing)
+import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding qualified as Text
 import Data.Text.Encoding.Error (lenientDecode)
+import Data.Type.Coercion (coerceWith)
+import GHC.Foreign qualified as Foreign
+import GHC.IO.Encoding (getForeignEncoding)
 import Shell (Runner, ShellT, runShellT, traceToStderr)
-import Shell.Cmd (Cmd (..), CmdError (..), CmdOutput (..), FromResult (..), StdioConfig (..), osToText, renderCmd)
+import Shell.Cmd (Cmd (..), CmdError (..), CmdOutput (..), FromResult (..), OsString, StdioConfig (..), osToText, renderCmd)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
 import System.Info qualified as Info
 import System.IO (BufferMode (NoBuffering), Handle, hClose, hSetBinaryMode, hSetBuffering)
 import System.IO.Error (isResourceVanishedError)
+import System.OsPath qualified as OsPath
+import System.OsString.Internal.Types (PosixString (..), coercionToPlatformTypes)
 import System.Process (
   CreateProcess (..),
   StdStream (CreatePipe, Inherit),
@@ -102,20 +110,22 @@ tryExecIO c = fromResult c <$> liftIO (localProcessRunner c)
 --
 -- Supports concurrent stdin\/stdout\/stderr piping, bounded capture, environment
 -- deltas, optional timeouts with process-group cleanup, and t'StdioConfig' stream
--- inheritance. Fails closed with 'CmdSpawnError' if an 'Shell.Cmd.OsString'
--- value cannot be represented losslessly for @System.Process@.
+-- inheritance. On POSIX, @cwd@ and @env@ round-trip losslessly through GHC's
+-- filesystem encoding (even under @LC_ALL=C@); @prog@ and @args@ are checked
+-- against GHC's active foreign encoding and fail closed with 'CmdSpawnError'
+-- whenever @System.Process@ cannot represent them losslessly.
 localProcessRunner :: Runner IO
 localProcessRunner c = do
   let rendered = renderCmd c
-      decoded = do
-        prog <- Text.unpack <$> osToText (cmdProgram c)
-        args <- traverse (fmap Text.unpack . osToText) (cmdArgs c)
-        dir <- traverse (fmap Text.unpack . osToText) (cmdCwd c)
-        envDeltas <-
-          traverse
-            (\(k, mv) -> (,) <$> (Text.unpack <$> osToText k) <*> traverse (fmap Text.unpack . osToText) mv)
-            (cmdEnv c)
-        pure (prog, args, dir, envDeltas)
+  decoded <- runExceptT $ do
+    prog <- encodeArgOsE (cmdProgram c)
+    args <- traverse encodeArgOsE (cmdArgs c)
+    dir <- traverse encodeFsOsE (cmdCwd c)
+    envDeltas <-
+      traverse
+        (\(k, mv) -> (,) <$> encodeFsOsE k <*> traverse encodeFsOsE mv)
+        (cmdEnv c)
+    pure (prog, args, dir, envDeltas)
   case decoded of
     Left err ->
       pure (Left (CmdSpawnError rendered ("cannot encode OsString losslessly for System.Process: " <> err)))
@@ -189,6 +199,61 @@ localProcessRunner c = do
                   let outTxt = Text.decodeUtf8With lenientDecode outBytes
                       errTxt = Text.decodeUtf8With lenientDecode errBytes
                    in pure (Left (CmdFailed rendered code outTxt errTxt))
+
+encodeFsOsE :: OsString -> ExceptT Text IO String
+encodeFsOsE os = do
+  res <- liftIO (encodeFsOs os)
+  either throwError pure res
+
+encodeArgOsE :: OsString -> ExceptT Text IO String
+encodeArgOsE os = do
+  res <- liftIO (encodeArgOs os)
+  either throwError pure res
+
+encodeFsOs :: OsString -> IO (Either Text String)
+encodeFsOs os = case coercionToPlatformTypes of
+  Right (_, co) ->
+    let raw = SBS.fromShort (getPosixString (coerceWith co os))
+     in if BS.elem 0 raw
+          then pure (Left "contains NUL byte")
+          else first (Text.pack . show) <$> try @SomeException (OsPath.decodeFS os)
+  Left _ ->
+    case osToText os of
+      Left err -> pure (Left err)
+      Right txt
+        | Text.any (== '\0') txt -> pure (Left "contains NUL character")
+        | otherwise -> pure (Right (Text.unpack txt))
+
+encodeArgOs :: OsString -> IO (Either Text String)
+encodeArgOs os = case coercionToPlatformTypes of
+  Right (_, co) ->
+    let raw = SBS.fromShort (getPosixString (coerceWith co os))
+     in if BS.elem 0 raw
+          then pure (Left "contains NUL byte")
+          else case osToText os of
+            Left err -> pure (Left err)
+            Right txt -> do
+              let s = Text.unpack txt
+              enc <- getForeignEncoding
+              roundTripped <- try @IOException (Foreign.withCString enc s BS.packCString)
+              case roundTripped of
+                Left ioErr -> pure (Left (Text.pack (show ioErr)))
+                Right encoded
+                  | encoded == raw -> pure (Right s)
+                  | otherwise ->
+                      pure
+                        ( Left
+                            ( "active foreign encoding ("
+                                <> Text.pack (show enc)
+                                <> ") cannot encode argument losslessly; set a UTF-8 locale such as LC_ALL=C.UTF-8"
+                            )
+                        )
+  Left _ ->
+    case osToText os of
+      Left err -> pure (Left err)
+      Right txt
+        | Text.any (== '\0') txt -> pure (Left "contains NUL character")
+        | otherwise -> pure (Right (Text.unpack txt))
 
 resolveProcessEnv :: [(String, Maybe String)] -> IO (Maybe [(String, String)])
 resolveProcessEnv [] = pure Nothing
