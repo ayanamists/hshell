@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.os }} (GHC ${{ matrix.ghc }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        ghc: ['9.10']
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: haskell-actions/setup@v2
+        id: setup-haskell
+        with:
+          ghc-version: ${{ matrix.ghc }}
+          cabal-version: latest
+
+      - name: Cache cabal store
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ steps.setup-haskell.outputs.cabal-store }}
+            dist-newstyle
+          key: ${{ runner.os }}-ghc-${{ steps.setup-haskell.outputs.ghc-version }}-${{ hashFiles('hshell.cabal') }}
+          restore-keys: |
+            ${{ runner.os }}-ghc-${{ steps.setup-haskell.outputs.ghc-version }}-
+
+      - name: Update cabal index
+        run: cabal update
+
+      - name: Build
+        run: cabal build all --enable-tests
+
+      - name: Run test suite
+        run: cabal test all --test-show-details=direct
+
+      - name: Linux non-UTF-8 locale (LC_ALL=C) integration tests
+        if: runner.os == 'Linux'
+        env:
+          LC_ALL: C
+          LANG: C
+        run: cabal test all --test-show-details=direct --test-option=--match --test-option="non-UTF"
+
+      - name: Build Haddock
+        if: runner.os == 'Linux'
+        run: cabal haddock all

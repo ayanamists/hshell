@@ -17,6 +17,7 @@ import Control.Monad.Trans.State.Strict (State, modify', runState)
 import Data.Aeson (Value, encode, object, (.=))
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
+import Data.ByteString.Short qualified as SBS
 import Data.Either (isLeft, isRight)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict (Map)
@@ -25,13 +26,21 @@ import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding qualified as Text
+import Data.Type.Coercion (coerceWith, sym)
 import Data.Word (Word8)
 import Shell
 import Shell.FS qualified as FS
 import Shell.Process (execIO, execIO_, execIOWith, execIOWith_, localProcessRunner, sh, tryExecIO)
 import System.Directory (canonicalizePath, createDirectory, doesDirectoryExist)
+import System.Environment (getExecutablePath)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
+import System.Info qualified as Info
+import System.OsString.Internal.Types (
+  PosixString (..),
+  WindowsString (..),
+  coercionToPlatformTypes,
+ )
 import Test.Hspec
 import Test.Hspec.QuickCheck (prop)
 import Test.QuickCheck
@@ -101,6 +110,14 @@ instance Arbitrary NonUtf8LineBytes where
 
 okOut :: BS.ByteString -> CmdOutput
 okOut bytes = CmdOutput 0 bytes BS.empty
+
+-- | Construct a platform-native invalid OsString:
+-- * POSIX: invalid UTF-8 bytes ("foo\xff\xfe")
+-- * Windows: unpaired UTF-16LE high surrogate ("f" + U+D800)
+mkInvalidPlatformOs :: OsString
+mkInvalidPlatformOs = case coercionToPlatformTypes of
+  Right (_, co) -> coerceWith (sym co) (PosixString (SBS.toShort (BS.pack [0x66, 0x6f, 0x6f, 0xff, 0xfe])))
+  Left (_, co) -> coerceWith (sym co) (WindowsString (SBS.toShort (BS.pack [0x66, 0x00, 0x00, 0xd8])))
 
 -- ---------------------------------------------------------------------------
 -- Spec
@@ -444,82 +461,84 @@ line2'
                    , "$ curl <redacted>"
                    ]
 
-    it "executes real subprocesses via localProcessRunner (cwd, env, unsetEnv, stdin, Bool, timeout)" $
+    it "executes real subprocesses via localProcessRunner (cwd, env, unsetEnv, stdin, check, timeout)" $
       withSystemTempDirectory "shell-spec-" $ \tmpDir -> do
+        exe <- getExecutablePath
         canonTmp <- canonicalizePath tmpDir
         runShellT localProcessRunner $ do
-          out <- tryRun @Text [cmd|/bin/echo hello world|]
+          out <- tryRun @Text [cmd|{exe} __hshell_child__ echo hello world|]
           liftIO $ out `shouldBe` Right "hello world"
 
-          pwdOut <- tryRun @Text ([cmd|/bin/pwd|] & inDir canonTmp)
+          pwdOut <- tryRun @Text ([cmd|{exe} __hshell_child__ pwd|] & inDir canonTmp)
           canonPwd <- liftIO $ canonicalizePath (Text.unpack (fromMaybe "" (either (const Nothing) Just pwdOut)))
           liftIO $ canonPwd `shouldBe` canonTmp
 
           -- End-to-end OsPath output -> inDirOs chaining + NullSeparated [OsPath]
-          pwdOs <- tryRun @OsPath ([cmd|/bin/pwd|] & inDirText (Text.pack canonTmp))
+          pwdOs <- tryRun @OsPath ([cmd|{exe} __hshell_child__ pwd|] & inDirText (Text.pack canonTmp))
           case pwdOs of
             Left err -> liftIO $ expectationFailure ("pwdOs failed: " <> show err)
             Right dirOs -> do
-              pwdOs2 <- tryRun @OsPath ([cmd|/bin/pwd|] & inDirOs dirOs)
+              pwdOs2 <- tryRun @OsPath ([cmd|{exe} __hshell_child__ pwd|] & inDirOs dirOs)
               liftIO $ pwdOs2 `shouldBe` Right dirOs
 
-          -- Output-side non-UTF-8 OsPath capture is 100% lossless via raw pipe bytes
+          -- Output-side non-UTF-8 OsPath capture via raw pipe bytes
           let nonUtf8Bytes = BS.pack [0x66, 0x6f, 0x6f, 0xff, 0xfe]
               nonUtf8Os = osFromRawBytes nonUtf8Bytes
-          capturedNonUtf8Os <- tryRun @OsPath ([cmd|/bin/cat|] & withStdin (nonUtf8Bytes <> "\n"))
+          capturedNonUtf8Os <- tryRun @OsPath ([cmd|{exe} __hshell_child__ cat|] & withStdin (nonUtf8Bytes <> "\n"))
           liftIO $ capturedNonUtf8Os `shouldBe` Right nonUtf8Os
 
-          -- Input-side non-UTF-8 OsString fails closed with CmdSpawnError on System.Process
-          -- rather than silently truncating bytes via GHC's getForeignEncoding
-          spawnReject <- tryRun @OsPath [cmd|/usr/bin/printf %s {nonUtf8Os}|]
+          -- Input-side invalid platform OsString fails closed with CmdSpawnError on System.Process
+          let invalidOs = mkInvalidPlatformOs
+          spawnReject <- tryRun @OsPath [cmd|{exe} __hshell_child__ echo {invalidOs}|]
           liftIO $ case spawnReject of
             Left (CmdSpawnError _ _) -> pure ()
             other -> expectationFailure ("expected fail-closed CmdSpawnError, got: " <> show other)
 
-          nullPaths <- tryRun @(NullSeparated [OsPath]) [cmd|/usr/bin/printf 'a\nb\000c\000'|]
+          nullPaths <- tryRun @(NullSeparated [OsPath]) [cmd|{exe} __hshell_child__ emit-raw null-paths|]
           liftIO $ nullPaths `shouldBe` Right (NullSeparated [osFromText "a\nb", osFromText "c"])
 
           envOut <-
             tryRun @Text $
-              [cmd|/bin/sh -c 'printf "%s|%s" "$SHELL_SPEC_A" "${{SHELL_SPEC_B-unset}}"'|]
+              [cmd|{exe} __hshell_child__ env2 SHELL_SPEC_A SHELL_SPEC_B|]
                 & withEnv "SHELL_SPEC_A" "alpha"
                 & withEnv "SHELL_SPEC_B" "beta"
                 & unsetEnv "SHELL_SPEC_B"
           liftIO $ envOut `shouldBe` Right "alpha|unset"
 
-          stdinOut <- tryRun @Text ([cmd|/bin/cat|] & withStdin "piped-payload\n")
+          stdinOut <- tryRun @Text ([cmd|{exe} __hshell_child__ cat|] & withStdin "piped-payload\n")
           liftIO $ stdinOut `shouldBe` Right "piped-payload"
 
-          stdinTextOut <- tryRun @Text ([cmd|/bin/cat|] & withStdinText "你好-stdin\n")
+          stdinTextOut <- tryRun @Text ([cmd|{exe} __hshell_child__ cat|] & withStdinText "你好-stdin\n")
           liftIO $ stdinTextOut `shouldBe` Right "你好-stdin"
 
           -- >256KB bidirectional stdin/stdout round-trip: would deadlock OS pipe buffers if stdin were synchronous
           let bigPayload = BS.replicate (256 * 1024) 0x61
-          bigOut <- tryRun @BS.ByteString ([cmd|/bin/cat|] & withStdin bigPayload & withTimeout 5)
+          bigOut <- tryRun @BS.ByteString ([cmd|{exe} __hshell_child__ cat|] & withStdin bigPayload & withTimeout 5)
           liftIO $ bigOut `shouldBe` Right bigPayload
 
-          -- Large stdin into an early-exiting process must absorb EPIPE cleanly
-          epipeOk <- tryCheck ([cmd|/usr/bin/true|] & withStdin bigPayload & withTimeout 5)
+          -- Large stdin into an early-exiting process must absorb broken pipe cleanly
+          epipeOk <- tryCheck ([cmd|{exe} __hshell_child__ exit 0|] & withStdin bigPayload & withTimeout 5)
           liftIO $ epipeOk `shouldBe` Right True
 
-          okTrue <- tryCheck [cmd|/usr/bin/true|]
-          okFalse <- tryCheck [cmd|/usr/bin/false|]
-          okIgnoredFalse <- tryCheck ([cmd|/usr/bin/false|] & ignoreStatus)
-          maybeOk <- tryRunMaybe @Text [cmd|/bin/echo hi|]
-          maybeFail <- tryRunMaybe @Text [cmd|/usr/bin/false|]
+          okTrue <- tryCheck [cmd|{exe} __hshell_child__ exit 0|]
+          okFalse <- tryCheck [cmd|{exe} __hshell_child__ exit 1|]
+          okIgnoredFalse <- tryCheck ([cmd|{exe} __hshell_child__ exit 1|] & ignoreStatus)
+          maybeOk <- tryRunMaybe @Text [cmd|{exe} __hshell_child__ echo hi|]
+          maybeFail <- tryRunMaybe @Text [cmd|{exe} __hshell_child__ exit 1|]
           liftIO $ okTrue `shouldBe` Right True
           liftIO $ okFalse `shouldBe` Right False
           liftIO $ okIgnoredFalse `shouldBe` Right False
           liftIO $ maybeOk `shouldBe` Right (Just "hi")
           liftIO $ maybeFail `shouldBe` Right Nothing
 
-          timedOut <- tryRun @() ([cmd|/bin/sleep 10|] & withTimeout 1)
+          timedOut <- tryRun @() ([cmd|{exe} __hshell_child__ sleep 10|] & withTimeout 1)
           liftIO $ case timedOut of
             Left (CmdTimeout _ 1) -> pure ()
             other -> expectationFailure ("expected CmdTimeout 1, got: " <> show other)
 
     it "supports orthogonal StdioConfig modifiers, runLive, and runInteractive (pure & real subprocesses)" $
       withSystemTempDirectory "shell-stdio-" $ \tmpDir -> do
+        exe <- getExecutablePath
         -- Pure verification of orthogonal composition: runLive, runInteractive, inheritStdin/Stdout/Stderr
         let pureWorkflow :: (MonadShell m) => m (Either CmdError ())
             pureWorkflow = runExceptT $ do
@@ -544,29 +563,30 @@ line2'
         let outFile = tmpDir </> "live-stdin.txt"
             ttyFile = tmpDir </> "tty-stdin.txt"
         res <- sh $ do
-          outStderr <- run @CmdOutput ([cmd|/bin/sh -c 'printf "captured-out"'|] & inheritStderr)
-          outPicker <- run @CmdOutput ([cmd|/bin/sh -c 'printf "picked-out"'|] & inheritStdin & inheritStderr)
-          runLive [cmd|/usr/bin/true|]
-          runLive ([cmd|/bin/sh -c 'cat > "$1"' _ {outFile}|] & withStdinText "from-live-stdin")
-          runInteractive [cmd|/usr/bin/true|]
-          runInteractive ([cmd|/bin/sh -c 'cat > "$1"' _ {ttyFile}|] & withStdinText "from-tty-stdin")
+          outStderr <- run @CmdOutput ([cmd|{exe} __hshell_child__ out-err captured-out ""|] & inheritStderr)
+          outPicker <- run @CmdOutput ([cmd|{exe} __hshell_child__ out-err picked-out ""|] & inheritStdin & inheritStderr)
+          runLive [cmd|{exe} __hshell_child__ exit 0|]
+          runLive ([cmd|{exe} __hshell_child__ write-stdin {outFile}|] & withStdinText "from-live-stdin")
+          runInteractive [cmd|{exe} __hshell_child__ exit 0|]
+          runInteractive ([cmd|{exe} __hshell_child__ write-stdin {ttyFile}|] & withStdinText "from-tty-stdin")
           pure (outStderr, outPicker)
         res `shouldBe` Right (CmdOutput 0 "captured-out" BS.empty, CmdOutput 0 "picked-out" BS.empty)
         BS.readFile outFile `shouldReturn` "from-live-stdin"
         BS.readFile ttyFile `shouldReturn` "from-tty-stdin"
 
         -- Non-zero exit and timeout still work cleanly in InheritOutput and InheritStdio
-        liveFail <- sh (runLive [cmd|/usr/bin/false|])
+        liveFail <- sh (runLive [cmd|{exe} __hshell_child__ exit 1|])
         liveFail `shouldSatisfy` isLeft
-        ttyFail <- sh (runInteractive [cmd|/usr/bin/false|])
+        ttyFail <- sh (runInteractive [cmd|{exe} __hshell_child__ exit 1|])
         ttyFail `shouldSatisfy` isLeft
-        ttyTimeout <- sh (runInteractive ([cmd|/bin/sleep 10|] & withTimeout 1))
+        ttyTimeout <- sh (runInteractive ([cmd|{exe} __hshell_child__ sleep 10|] & withTimeout 1))
         case ttyTimeout of
           Left (CmdTimeout _ 1) -> pure ()
           other -> expectationFailure ("expected CmdTimeout 1 for inheritStdio, got: " <> show other)
 
     it "supports composable observability middlewares around localProcessRunner" $
       withSystemTempDirectory "shell-obs-" $ \root -> do
+        exe <- getExecutablePath
         eventsRef <- newIORef ([] :: [(Text, Int)])
         let exitOf (Left (CmdFailed _ ec _ _)) = ec
             exitOf (Left _) = -1
@@ -578,38 +598,38 @@ line2'
               pure res
             runner = composeMiddleware [auditMiddleware] localProcessRunner
         res <- runShellT runner $ do
-          a <- tryRun @Text ([cmd|/bin/echo observed-shell|] & inDir root & withTimeout 15)
+          a <- tryRun @Text ([cmd|{exe} __hshell_child__ echo observed-shell|] & inDir root & withTimeout 15)
           let bigText = Text.replicate (16 * 1024) "abcdefgh"
-          b <- tryRun @Text ([cmd|/bin/cat|] & inDir root & withStdinText bigText & withTimeout 15)
+          b <- tryRun @Text ([cmd|{exe} __hshell_child__ cat|] & inDir root & withStdinText bigText & withTimeout 15)
           pure (a, b == Right bigText)
         res `shouldBe` (Right "observed-shell", True)
         events <- readIORef eventsRef
-        events
-          `shouldBe` [ ("/bin/echo observed-shell", 0)
-                     , ("/bin/cat", 0)
-                     ]
+        map snd events `shouldBe` [0, 0]
+        length events `shouldBe` 2
 
     it "supports direct MonadIO execution via Shell.Process without adding ShellT to an existing stack" $ do
+      exe <- getExecutablePath
       let appSuccess :: ReaderT () (ExceptT Text IO) Text
           appSuccess = do
-            execIOWith_ formatCmdError [cmd|/usr/bin/true|]
-            execIOWith @Text formatCmdError [cmd|/bin/echo direct-monadio|]
+            execIOWith_ formatCmdError [cmd|{exe} __hshell_child__ exit 0|]
+            execIOWith @Text formatCmdError [cmd|{exe} __hshell_child__ echo direct-monadio|]
           appFail :: ReaderT () (ExceptT Text IO) ()
-          appFail = execIOWith_ formatCmdError [cmd|/usr/bin/false|]
+          appFail = execIOWith_ formatCmdError [cmd|{exe} __hshell_child__ exit 1|]
           directCmdErr :: ExceptT CmdError IO Text
           directCmdErr = do
-            execIO_ [cmd|/usr/bin/true|]
-            execIO @Text [cmd|/bin/echo direct-cmderr|]
+            execIO_ [cmd|{exe} __hshell_child__ exit 0|]
+            execIO @Text [cmd|{exe} __hshell_child__ echo direct-cmderr|]
       runExceptT (runReaderT appSuccess ()) `shouldReturn` Right "direct-monadio"
       failed <- runExceptT (runReaderT appFail ())
       failed `shouldSatisfy` isLeft
       runExceptT directCmdErr `shouldReturn` Right "direct-cmderr"
-      tryExecIO @Text [cmd|/bin/echo ok|] `shouldReturn` Right "ok"
-      tryFail <- tryExecIO @() [cmd|/usr/bin/false|]
+      tryExecIO @Text [cmd|{exe} __hshell_child__ echo ok|] `shouldReturn` Right "ok"
+      tryFail <- tryExecIO @() [cmd|{exe} __hshell_child__ exit 1|]
       tryFail `shouldSatisfy` isLeft
 
     it "preserves lexical precedence (per-command > inner scope > outer scope) across sh and custom mySh" $
       withSystemTempDirectory "shell-scope-" $ \root -> do
+        exe <- getExecutablePath
         let dirA = root </> "a"
             dirB = root </> "b"
         createDirectory dirA
@@ -623,30 +643,30 @@ line2'
             withCwd canonA $
               withDefaultEnv "SHELL_SCOPE_VAR" "outer" $
                 withDefaultTimeout 15 $ do
-                  p1 <- run @Text [cmd|/bin/pwd|]
-                  e1 <- run @Text [cmd|/bin/sh -c 'printf "%s" "$SHELL_SCOPE_VAR"'|]
+                  p1 <- run @Text [cmd|{exe} __hshell_child__ pwd|]
+                  e1 <- run @Text [cmd|{exe} __hshell_child__ env SHELL_SCOPE_VAR|]
                   (p2, e2, p3, e3) <-
                     withCwd canonB $
                       withDefaultEnv "SHELL_SCOPE_VAR" "inner" $ do
-                        innerPwd <- run @Text [cmd|/bin/pwd|]
-                        innerEnv <- run @Text [cmd|/bin/sh -c 'printf "%s" "$SHELL_SCOPE_VAR"'|]
-                        overridePwd <- run @Text ([cmd|/bin/pwd|] & inDir canonA)
+                        innerPwd <- run @Text [cmd|{exe} __hshell_child__ pwd|]
+                        innerEnv <- run @Text [cmd|{exe} __hshell_child__ env SHELL_SCOPE_VAR|]
+                        overridePwd <- run @Text ([cmd|{exe} __hshell_child__ pwd|] & inDir canonA)
                         overrideEnv <-
                           run @Text
-                            ( [cmd|/bin/sh -c 'printf "%s" "$SHELL_SCOPE_VAR"'|]
+                            ( [cmd|{exe} __hshell_child__ env SHELL_SCOPE_VAR|]
                                 & withEnv "SHELL_SCOPE_VAR" "cmd"
                             )
                         pure (innerPwd, innerEnv, overridePwd, overrideEnv)
                   -- Leaving inner scope restores outer cwd & env automatically
-                  p4 <- run @Text [cmd|/bin/pwd|]
-                  e4 <- run @Text [cmd|/bin/sh -c 'printf "%s" "$SHELL_SCOPE_VAR"'|]
+                  p4 <- run @Text [cmd|{exe} __hshell_child__ pwd|]
+                  e4 <- run @Text [cmd|{exe} __hshell_child__ env SHELL_SCOPE_VAR|]
                   -- withDefaultUnsetEnv removes outer env while per-command withEnv can restore it
                   (u1, u2) <-
                     withDefaultUnsetEnv "SHELL_SCOPE_VAR" $ do
-                      unsetVal <- run @Text [cmd|/bin/sh -c 'printf "%s" "${{SHELL_SCOPE_VAR-unset}}"'|]
+                      unsetVal <- run @Text [cmd|{exe} __hshell_child__ env SHELL_SCOPE_VAR|]
                       resetVal <-
                         run @Text
-                          ( [cmd|/bin/sh -c 'printf "%s" "${{SHELL_SCOPE_VAR-unset}}"'|]
+                          ( [cmd|{exe} __hshell_child__ env SHELL_SCOPE_VAR|]
                               & withEnv "SHELL_SCOPE_VAR" "restored"
                           )
                       pure (unsetVal, resetVal)
@@ -690,23 +710,41 @@ line2'
         map renderCmd seen `shouldBe` ["curl <redacted>", "curl <redacted>"]
 
   describe "combineOsPath, nested relative withCwd & Shell.FS" $ do
-    prop "combineOsPath joins relative paths associatively, overrides on absolute, and preserves non-UTF-8 bytes" $
+    prop "combineOsPath joins relative paths associatively, overrides on absolute, and preserves raw bytes" $
       \(NonUtf8LineBytes rawSeg) ->
-        let base = osFromText "/abs/repo"
-            baseSlash = osFromText "/abs/repo/"
-            rel1 = osFromText "packages"
-            rel2 = osFromText "app"
-            absOverride = osFromText "/tmp/other"
-            nonUtf8Seg = osFromRawBytes (BS.filter (/= 0x2f) rawSeg)
-         in combineOsPath base (combineOsPath rel1 rel2) === combineOsPath (combineOsPath base rel1) rel2
-              .&&. combineOsPath base rel1 === combineOsPath baseSlash rel1
-              .&&. combineOsPath base absOverride === absOverride
-              .&&. combineOsPath base (osFromText "") === base
-              .&&. combineOsPath (osFromText "") rel1 === rel1
-              .&&. combineOsPath base nonUtf8Seg === osFromRawBytes ("/abs/repo/" <> BS.filter (/= 0x2f) rawSeg)
+        if Info.os == "mingw32"
+          then
+            let base = osFromText "C:\\abs\\repo"
+                baseSlash = osFromText "C:\\abs\\repo\\"
+                rel1 = osFromText "packages"
+                rel2 = osFromText "app"
+                absDrive = osFromText "D:\\other"
+                absUnc = osFromText "\\\\server\\share"
+                invalidWin = mkInvalidPlatformOs
+             in combineOsPath base (combineOsPath rel1 rel2) === combineOsPath (combineOsPath base rel1) rel2
+                  .&&. combineOsPath base rel1 === combineOsPath baseSlash rel1
+                  .&&. combineOsPath base absDrive === absDrive
+                  .&&. combineOsPath base absUnc === absUnc
+                  .&&. combineOsPath base (osFromText "") === base
+                  .&&. combineOsPath (osFromText "") rel1 === rel1
+                  .&&. isLeft (osToText (combineOsPath base invalidWin))
+          else
+            let base = osFromText "/abs/repo"
+                baseSlash = osFromText "/abs/repo/"
+                rel1 = osFromText "packages"
+                rel2 = osFromText "app"
+                absOverride = osFromText "/tmp/other"
+                nonUtf8Seg = osFromRawBytes (BS.filter (/= 0x2f) rawSeg)
+             in combineOsPath base (combineOsPath rel1 rel2) === combineOsPath (combineOsPath base rel1) rel2
+                  .&&. combineOsPath base rel1 === combineOsPath baseSlash rel1
+                  .&&. combineOsPath base absOverride === absOverride
+                  .&&. combineOsPath base (osFromText "") === base
+                  .&&. combineOsPath (osFromText "") rel1 === rel1
+                  .&&. combineOsPath base nonUtf8Seg === osFromRawBytes ("/abs/repo/" <> BS.filter (/= 0x2f) rawSeg)
 
     it "resolves nested relative withCwd and relative inDir against enclosing withCwd scopes" $
       withSystemTempDirectory "shell-relcwd-" $ \root -> do
+        exe <- getExecutablePath
         let pkgDir = root </> "packages"
             appDir = pkgDir </> "app"
             otherDir = root </> "other"
@@ -722,10 +760,10 @@ line2'
             withCwd canonRoot $
               withCwd "packages" $ do
                 curPkg <- currentCwd
-                pNested <- withCwd "app" (run @Text [cmd|/bin/pwd|])
-                pPerCmdRel <- run @Text ([cmd|/bin/pwd|] & inDir "app")
-                pPerCmdAbs <- run @Text ([cmd|/bin/pwd|] & inDir canonOther)
-                pScopeAbs <- withCwd canonOther (run @Text [cmd|/bin/pwd|])
+                pNested <- withCwd "app" (run @Text [cmd|{exe} __hshell_child__ pwd|])
+                pPerCmdRel <- run @Text ([cmd|{exe} __hshell_child__ pwd|] & inDir "app")
+                pPerCmdAbs <- run @Text ([cmd|{exe} __hshell_child__ pwd|] & inDir canonOther)
+                pScopeAbs <- withCwd canonOther (run @Text [cmd|{exe} __hshell_child__ pwd|])
                 pure (curPkg, pNested, pPerCmdRel, pPerCmdAbs, pScopeAbs)
         case res of
           Left err -> expectationFailure ("nested relative withCwd failed: " <> show err)
@@ -738,6 +776,7 @@ line2'
 
     it "executes Shell.FS operations relative to active withCwd with structured FsError handling" $
       withSystemTempDirectory "shell-fs-" $ \root -> do
+        exe <- getExecutablePath
         canonRoot <- canonicalizePath root
         -- Run FS and shell commands seamlessly together inside a single sh $ withCwd block
         let liftFs = FS.fsWith (CmdSpawnError "fs" . FS.formatFsError)
@@ -748,11 +787,11 @@ line2'
               missing <- FS.tryFs (FS.readText "does-not-exist.txt")
               liftIO $ missing `shouldSatisfy` isLeft
 
-              -- Write inside nested relative withCwd and immediately read via /bin/cat
+              -- Write inside nested relative withCwd and immediately read via child helper
               (catOut, existsFile, existsDir, entries, copiedText, badUtf8Res, existsAfterRemove) <-
                 withCwd "packages/app" $ do
                   liftFs (FS.writeText "VERSION" "1.2.3\n")
-                  catVersion <- run @Text [cmd|/bin/cat VERSION|]
+                  catVersion <- run @Text [cmd|{exe} __hshell_child__ cat-file VERSION|]
                   ef <- FS.fileExists "VERSION"
                   ed <- FS.dirExists "."
                   liftFs $ do
@@ -796,6 +835,7 @@ line2'
         mappedErr `shouldSatisfy` isLeft
 
     it "creates and cleans up temporary directories with Shell.FS.withTempDir on normal exit, CmdError, and IO exception" $ do
+      exe <- getExecutablePath
       let liftFs = FS.fsWith (CmdSpawnError "fs" . FS.formatFsError)
 
       -- Normal exit: dir exists inside block, removed after block
@@ -804,7 +844,7 @@ line2'
         liftIO (writeIORef dirRef1 tmpDir)
         withCwd tmpDir $ do
           liftFs (FS.writeText "nested/hello.txt" "world")
-          run @Text [cmd|/bin/cat nested/hello.txt|]
+          run @Text [cmd|{exe} __hshell_child__ cat-file nested/hello.txt|]
       res1 `shouldBe` Right "world"
       d1 <- readIORef dirRef1
       doesDirectoryExist d1 `shouldReturn` False
@@ -815,7 +855,7 @@ line2'
         liftIO (writeIORef dirRef2 (Text.unpack (osToTextLossy tmpOs)))
         withCwdOs tmpOs $ do
           liftFs (FS.writeText "marker.txt" "x")
-          run_ [cmd|/usr/bin/false|]
+          run_ [cmd|{exe} __hshell_child__ exit 1|]
       res2 `shouldSatisfy` isLeft
       d2 <- readIORef dirRef2
       doesDirectoryExist d2 `shouldReturn` False
@@ -829,3 +869,114 @@ line2'
       exRes `shouldSatisfy` isLeft
       d3 <- readIORef dirRef3
       doesDirectoryExist d3 `shouldReturn` False
+
+  describe "Cross-platform non-UTF integration tests (Linux, macOS, Windows)" $ do
+    it "handles non-UTF-8 and GBK/CP936 subprocess stdout consistently across platforms" $ do
+      exe <- getExecutablePath
+      runShellT localProcessRunner $ do
+        -- 1. Raw non-UTF-8 bytes [0x66, 0x6f, 0x6f, 0xff, 0xfe, 0x0a]
+        badText <- tryRun @Text [cmd|{exe} __hshell_child__ emit-raw non-utf8|]
+        badLines <- tryRun @[Text] [cmd|{exe} __hshell_child__ emit-raw non-utf8|]
+        rawBytes <- tryRun @BS.ByteString [cmd|{exe} __hshell_child__ emit-raw non-utf8|]
+        lossyOut <- tryRun @LossyText [cmd|{exe} __hshell_child__ emit-raw non-utf8|]
+        osOut <- tryRun @OsPath [cmd|{exe} __hshell_child__ emit-raw non-utf8|]
+        liftIO $ do
+          case badText of
+            Left (CmdDecodeError _ _) -> pure ()
+            other -> expectationFailure ("expected CmdDecodeError for non-UTF-8 Text, got: " <> show other)
+          case badLines of
+            Left (CmdDecodeError _ _) -> pure ()
+            other -> expectationFailure ("expected CmdDecodeError for non-UTF-8 [Text], got: " <> show other)
+          rawBytes `shouldBe` Right (BS.pack [0x66, 0x6f, 0x6f, 0xff, 0xfe, 0x0a])
+          lossyOut `shouldBe` Right (LossyText "foo\xfffd\xfffd")
+          osOut `shouldBe` Right (osFromRawBytes (BS.pack [0x66, 0x6f, 0x6f, 0xff, 0xfe]))
+
+        -- 2. Legacy GBK/CP936 stdout bytes with CRLF ("你好\r\n" in GBK)
+        gbkText <- tryRun @Text [cmd|{exe} __hshell_child__ emit-raw gbk|]
+        gbkRaw <- tryRun @BS.ByteString [cmd|{exe} __hshell_child__ emit-raw gbk|]
+        gbkLossy <- tryRun @LossyText [cmd|{exe} __hshell_child__ emit-raw gbk|]
+        liftIO $ do
+          case gbkText of
+            Left (CmdDecodeError _ _) -> pure ()
+            other -> expectationFailure ("expected CmdDecodeError for GBK Text, got: " <> show other)
+          gbkRaw `shouldBe` Right (BS.pack [0xc4, 0xe3, 0xba, 0xc3, 0x0d, 0x0a])
+          case gbkLossy of
+            Right (LossyText txt) -> txt `shouldSatisfy` Text.isInfixOf "\xfffd"
+            other -> expectationFailure ("expected LossyText with replacement chars, got: " <> show other)
+
+        -- 3. CRLF line splitting works identically on all platforms
+        crlfLines <- tryRun @[Text] [cmd|{exe} __hshell_child__ emit-raw crlf-lines|]
+        liftIO $ crlfLines `shouldBe` Right ["one", "two", "three"]
+
+    it "fails closed on invalid platform OsString inputs (non-UTF-8 on POSIX, lone UTF-16 surrogate on Windows)" $ do
+      exe <- getExecutablePath
+      let badOs = mkInvalidPlatformOs
+      osToText badOs `shouldSatisfy` isLeft
+      osToTextLossy badOs `shouldSatisfy` Text.isInfixOf "\xfffd"
+
+      runShellT localProcessRunner $ do
+        rejArg <- tryRun @() [cmd|{exe} __hshell_child__ echo {badOs}|]
+        rejCwd <- tryRun @() ([cmd|{exe} __hshell_child__ pwd|] & inDirOs badOs)
+        rejEnv <- tryRun @() ([cmd|{exe} __hshell_child__ env BAD|] & withEnvOs (osFromText "BAD") badOs)
+        rejFs <- FS.tryFs (FS.readBytesOs badOs)
+        liftIO $ do
+          case rejArg of
+            Left (CmdSpawnError _ _) -> pure ()
+            other -> expectationFailure ("expected CmdSpawnError for invalid OsString arg, got: " <> show other)
+          case rejCwd of
+            Left (CmdSpawnError _ _) -> pure ()
+            other -> expectationFailure ("expected CmdSpawnError for invalid OsPath cwd, got: " <> show other)
+          case rejEnv of
+            Left (CmdSpawnError _ _) -> pure ()
+            other -> expectationFailure ("expected CmdSpawnError for invalid OsString env, got: " <> show other)
+          rejFs `shouldSatisfy` isLeft
+
+    it "round-trips Unicode (CJK) paths, env, and files across platforms" $
+      withSystemTempDirectory "shell-unicode-" $ \root -> do
+        exe <- getExecutablePath
+        let liftFs = FS.fsWith (CmdSpawnError "fs" . FS.formatFsError)
+        res <- sh $ withCwd root $ do
+          liftFs (FS.writeText "中文目录/测试.txt" "你好世界\n")
+          withCwd "中文目录" $ do
+            fromFs <- liftFs (FS.readText "测试.txt")
+            fromProc <- run @Text [cmd|{exe} __hshell_child__ cat-file 测试.txt|]
+            fromEnv <- run @Text ([cmd|{exe} __hshell_child__ env GREETING|] & withEnv "GREETING" "你好")
+            pure (fromFs, fromProc, fromEnv)
+        res `shouldBe` Right ("你好世界\n", "你好世界", "你好")
+
+    it "captures real on-disk non-UTF-8 Linux filenames losslessly via find -print0 and fails closed on re-spawn" $
+      when (Info.os /= "mingw32") $
+        withSystemTempDirectory "shell-linux-nonutf8-" $ \root -> do
+          exe <- getExecutablePath
+          let pyScript =
+                "import os, sys; p = os.fsencode(sys.argv[1]) + b'/bad_\\xff\\xfe.txt'; open(p, 'wb').write(b'ok')" :: Text
+          created <- sh $ check [cmd|python3 -c {pyScript} {root}|]
+          case created of
+            Right True -> do
+              -- On Linux (ext4/tmpfs), the raw non-UTF-8 file exists on disk!
+              runShellT localProcessRunner $ do
+                found <- tryRun @(NullSeparated [OsPath]) [cmd|find {root} -mindepth 1 -maxdepth 1 -print0|]
+                let expectedOs = osFromRawBytes (Text.encodeUtf8 (Text.pack root) <> "/bad_\xff\xfe.txt")
+                liftIO $ found `shouldBe` Right (NullSeparated [expectedOs])
+
+                badText <- tryRun @Text [cmd|find {root} -mindepth 1 -maxdepth 1 -print0|]
+                liftIO $ case badText of
+                  Left (CmdDecodeError _ _) -> pure ()
+                  other -> expectationFailure ("expected CmdDecodeError on non-UTF-8 filename, got: " <> show other)
+
+                -- Passing captured non-UTF-8 OsPath back into System.Process or Shell.FS fails closed
+                rejSpawn <- tryRun @() [cmd|{exe} __hshell_child__ echo {expectedOs}|]
+                rejFs <- FS.tryFs (FS.readBytesOs expectedOs)
+                liftIO $ do
+                  case rejSpawn of
+                    Left (CmdSpawnError _ _) -> pure ()
+                    other -> expectationFailure ("expected CmdSpawnError when spawning non-UTF-8 OsPath, got: " <> show other)
+                  rejFs `shouldSatisfy` isLeft
+            Right False ->
+              -- macOS APFS rejects invalid UTF-8 filenames at the kernel level (EILSEQ);
+              -- on Linux this MUST NOT fail.
+              when (Info.os == "linux") $
+                expectationFailure "Linux filesystem failed to create raw non-UTF-8 filename"
+            Left err ->
+              when (Info.os == "linux") $
+                expectationFailure ("python3 helper failed on Linux: " <> show err)

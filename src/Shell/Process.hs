@@ -29,6 +29,7 @@ import Control.Monad.Except (ExceptT, MonadError (..), runExceptT)
 import Control.Monad.IO.Class (MonadIO (..))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
+import Data.Char (toUpper)
 import Data.Int (Int64)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isNothing)
@@ -39,6 +40,7 @@ import Shell (Runner, ShellT, runShellT, traceToStderr)
 import Shell.Cmd (Cmd (..), CmdError (..), CmdOutput (..), FromResult (..), StdioConfig (..), osToText, renderCmd)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
+import System.Info qualified as Info
 import System.IO (BufferMode (NoBuffering), Handle, hClose, hSetBinaryMode, hSetBuffering)
 import System.IO.Error (isResourceVanishedError)
 import System.Process (
@@ -191,10 +193,12 @@ localProcessRunner c = do
 resolveProcessEnv :: [(String, Maybe String)] -> IO (Maybe [(String, String)])
 resolveProcessEnv [] = pure Nothing
 resolveProcessEnv deltas = do
-  base <- Map.fromList <$> getEnvironment
-  let apply acc (k, Just v) = Map.insert k v acc
-      apply acc (k, Nothing) = Map.delete k acc
-  pure (Just (Map.toList (foldl' apply base deltas)))
+  let isWin = Info.os == "mingw32"
+      normKey k = if isWin then map toUpper k else k
+  base <- Map.fromList . map (\(k, v) -> (normKey k, (k, v))) <$> getEnvironment
+  let apply acc (k, Just v) = Map.insert (normKey k) (k, v) acc
+      apply acc (k, Nothing) = Map.delete (normKey k) acc
+  pure (Just (Map.elems (foldl' apply base deltas)))
 
 readBounded :: Int64 -> Handle -> IO ByteString
 readBounded limit h = go 0 []
