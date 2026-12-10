@@ -5,7 +5,13 @@
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE UndecidableInstances #-}
 
--- | Monad-agnostic Haskell subprocess and scripting glue library.
+-- | @mtl@-style, @xshell@-inspired subprocess and scripting library for Haskell.
+--
+-- Built around an @mtl@-style interface ('MonadShell', t'ShellT', classy
+-- 'AsCmdError' \/ 'Shell.FS.AsFsError') on top of a pure t'Cmd' \/ 'Runner' \/
+-- t'ShellScope' core, so it works out of the box for standalone scripts
+-- ("Shell.Process"), @mtl@ \/ @ReaderT@ \/ @RIO@ applications, effect systems
+-- (@effectful@, @eff@), and pure @State@ unit tests.
 --
 -- See "Shell.Tutorial" for a walkthrough and worked examples.
 --
@@ -349,38 +355,38 @@ withSecretScope = localCmd secret
 -- | Execute a command and decode its stdout via 'FromResult', requiring exit code 0
 -- (unless 'ignoreStatus' is set). The result type @a@ is the first type parameter for
 -- concise @TypeApplications@ (e.g. @run \@Text@).
-run :: forall a m. (MonadShell m, MonadError CmdError m, FromResult a) => Cmd -> m a
+run :: forall a e m. (MonadShell m, MonadError e m, AsCmdError e, FromResult a) => Cmd -> m a
 run c = do
   raw <- execCmd c
-  either throwError pure (fromResult c raw)
+  either (throwError . fromCmdError) pure (fromResult c raw)
 
 -- | Execute a command, asserting exit code 0 and discarding stdout.
-run_ :: (MonadShell m, MonadError CmdError m) => Cmd -> m ()
+run_ :: (MonadShell m, MonadError e m, AsCmdError e) => Cmd -> m ()
 run_ = run
 
 -- | Execute a command with stdout and stderr inherited by the terminal, asserting exit code 0.
 -- Shorthand for @run_ . 'inheritOutput'@.
-runLive :: (MonadShell m, MonadError CmdError m) => Cmd -> m ()
+runLive :: (MonadShell m, MonadError e m, AsCmdError e) => Cmd -> m ()
 runLive = run_ . inheritOutput
 
 -- | Execute an interactive TTY command with inherited stdin, stdout, stderr, and Ctrl-C delegation.
 -- Shorthand for @run_ . 'inheritStdio'@.
-runInteractive :: (MonadShell m, MonadError CmdError m) => Cmd -> m ()
+runInteractive :: (MonadShell m, MonadError e m, AsCmdError e) => Cmd -> m ()
 runInteractive = run_ . inheritStdio
 
 -- | Execute a command and decode stdout as @Just a@ on exit code 0, or return @Nothing@
 -- on non-zero exit. Spawn, timeout, and decode errors still raise 'CmdError'.
-runMaybe :: forall a m. (MonadShell m, MonadError CmdError m, FromResult a) => Cmd -> m (Maybe a)
+runMaybe :: forall a e m. (MonadShell m, MonadError e m, AsCmdError e, FromResult a) => Cmd -> m (Maybe a)
 runMaybe c = do
   raw <- execCmd c
-  either throwError pure (maybeResult c raw)
+  either (throwError . fromCmdError) pure (maybeResult c raw)
 
 -- | Execute a command and return 'True' on exit code 0 or 'False' on non-zero exit.
 -- Spawn and timeout errors still raise 'CmdError'.
-check :: (MonadShell m, MonadError CmdError m) => Cmd -> m Bool
+check :: (MonadShell m, MonadError e m, AsCmdError e) => Cmd -> m Bool
 check c = do
   raw <- execCmd c
-  either throwError pure (checkResult raw)
+  either (throwError . fromCmdError) pure (checkResult raw)
 
 -- | Like 'run', mapping 'CmdError' into a custom error type @e@.
 runWith :: forall a e m. (MonadShell m, MonadError e m, FromResult a) => (CmdError -> e) -> Cmd -> m a

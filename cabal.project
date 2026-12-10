@@ -1,5 +1,8 @@
 packages: .
 
+tests: True
+write-ghc-environment-files: always
+
 package hshell
   ghc-options:
     -Werror=incomplete-patterns

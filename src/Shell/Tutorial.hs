@@ -62,12 +62,20 @@ import Shell.Cmd qualified as Cmd
 import Shell.FS qualified
 import Shell.Process (
   Sh,
+  ShellError (..),
+  formatShellError,
   localProcessRunner,
   runShell,
   runShellTrace,
   sh,
+  shRun,
   shTrace,
  )
+
+-- $setup
+-- >>> :set -XOverloadedStrings -XQuasiQuotes
+-- >>> import Data.Text (Text)
+-- >>> import Shell
 
 -- $overview
 --
@@ -82,14 +90,13 @@ import Shell.Process (
 -- > import Data.Text (Text)
 -- > import Shell
 -- > import Shell.FS qualified as FS
--- > import Shell.Process (shTrace)
+-- > import Shell.Process (ShellError, shTrace)
 -- >
--- > buildWithRev :: FilePath -> IO (Either CmdError Text)
+-- > buildWithRev :: FilePath -> IO (Either ShellError Text)
 -- > buildWithRev repo = shTrace $ withCwd repo $ withDefaultTimeout 300 $ do
 -- >   runLive [cmd|cabal build all|]
 -- >   sha <- run @Text [cmd|git rev-parse --short HEAD|]
--- >   FS.fsWith (CmdSpawnError "fs" . FS.formatFsError) $
--- >     FS.writeText "dist/BUILD_REV" (sha <> "\n")
+-- >   FS.writeText "dist/BUILD_REV" (sha <> "\n")
 -- >   pure sha
 --
 -- The library separates four concerns:
@@ -97,35 +104,35 @@ import Shell.Process (
 -- * "Shell.Cmd" and "Shell.QQ" define pure t'Cmd' values, compile-time
 --   template parsing, argument conversion ('ToArg', 'ToArgs'), and output
 --   decoding ('FromResult'). Neither depends on @IO@.
--- * "Shell" defines the 'MonadShell' interface, t'ShellT', 'Runner',
---   'Middleware', and lexical scoping combinators ('withCwd', 'withDefaultEnv',
---   'withDefaultTimeout', 'withSecretScope').
+-- * "Shell" defines the @mtl@-style 'MonadShell' interface, t'ShellT',
+--   'Runner', 'Middleware', and lexical scoping combinators ('withCwd',
+--   'withDefaultEnv', 'withDefaultTimeout', 'withSecretScope').
 -- * "Shell.FS" provides filesystem operations that follow 'withCwd' instead of
 --   the process-global working directory.
 -- * "Shell.Process" provides local OS execution ('localProcessRunner',
---   'runShell', 'runShellTrace', 'sh', and 'shTrace'). Keeping it in a separate
---   module lets application code import only "Shell" so tests and middlewares
---   can intercept every command.
+--   'runShell', 'runShellTrace', 'sh', 'shTrace', and one-shot 'shRun').
+--   Keeping it in a separate module lets application code import only "Shell"
+--   so tests and middlewares can intercept every command.
 
 -- $first-command
 --
 -- Enable @OverloadedStrings@ and @QuasiQuotes@ (GHC2021 already enables
--- @TypeApplications@ and @ImportQualifiedPost@). You can try commands directly
--- in @cabal repl@:
+-- @TypeApplications@ and @ImportQualifiedPost@). You can try one-shot commands
+-- with 'shRun' or multi-step blocks with 'sh' directly in @cabal repl@:
 --
 -- > ghci> :set -XOverloadedStrings -XQuasiQuotes
 -- > ghci> import Data.Text (Text)
 -- > ghci> import Shell
 -- > ghci> import Shell.Process
--- > ghci> sh $ run @Text [cmd|echo hello|]
+-- > ghci> shRun @Text [cmd|echo hello|]
 -- > Right "hello"
 -- > ghci> sh $ run @Text [cmd|uname -s|]
 -- > Right "Darwin"
 -- > ghci> sh $ check [cmd|test -f hshell.cabal|]
 -- > Right True
 --
--- A standalone executable wraps the same code in @main@ and formats any
--- 'CmdError' with 'formatCmdError':
+-- A standalone executable wraps a multi-step script in @sh@ and formats any
+-- t'ShellError' with 'formatShellError':
 --
 -- > {-# LANGUAGE OverloadedStrings, QuasiQuotes #-}
 -- >
@@ -134,7 +141,7 @@ import Shell.Process (
 -- > import Data.Text (Text)
 -- > import Data.Text.IO qualified as TIO
 -- > import Shell
--- > import Shell.Process (sh)
+-- > import Shell.Process (formatShellError, sh)
 -- > import System.Exit (exitFailure)
 -- > import System.IO (stderr)
 -- >
@@ -146,26 +153,29 @@ import Shell.Process (
 -- >     pure (user <> "@" <> host)
 -- >   case result of
 -- >     Left err -> do
--- >       TIO.hPutStrLn stderr (formatCmdError err)
+-- >       TIO.hPutStrLn stderr (formatShellError err)
 -- >       exitFailure
 -- >     Right label ->
 -- >       TIO.putStrLn label
 --
--- 'sh' has type @Sh a -> IO (Either CmdError a)@, where
--- @type Sh = ExceptT CmdError (ShellT IO)@. It runs commands with
--- 'localProcessRunner' and stops at the first 'CmdError'. Replace 'sh' with
+-- 'sh' has type @Sh a -> IO (Either ShellError a)@, where
+-- @type Sh = ExceptT ShellError (ShellT IO)@. Because t'ShellError' implements
+-- both 'AsCmdError' and 'Shell.FS.AsFsError', commands and "Shell.FS" calls
+-- work together inside 'sh' and stop at the first error. Replace 'sh' with
 -- 'shTrace' to print each command (@$ ...@) to @stderr@ before running it.
+-- For a single command without 'withCwd' scoping, 'shRun' runs directly in any
+-- 'MonadIO' and returns @Either CmdError a@.
 
 -- $commands
 --
 -- Just like Julia's backtick syntax, @[cmd|...|]@ constructs a t'Cmd' value
 -- without running anything. You can inspect it in GHCi:
 --
--- > ghci> let c = [cmd|echo hello world|]
--- > ghci> cmdProgramLossy c
--- > "echo"
--- > ghci> cmdArgsLossy c
--- > ["hello","world"]
+-- >>> let c = [cmd|echo hello world|]
+-- >>> cmdProgramLossy c
+-- "echo"
+-- >>> cmdArgsLossy c
+-- ["hello","world"]
 --
 -- The template is tokenized at compile time. Syntax errors (unclosed quotes,
 -- stray braces, invalid variable names) fail compilation rather than failing
@@ -178,28 +188,28 @@ import Shell.Process (
 -- @{var}@. Unlike a shell, interpolation never re-splits on whitespace or
 -- interprets metacharacters:
 --
--- > ghci> let name = "foo bar; rm -rf /" :: Text
--- > ghci> cmdArgsLossy [cmd|echo {name}|]
--- > ["foo bar; rm -rf /"]
+-- >>> let name = "foo bar; rm -rf /" :: Text
+-- >>> cmdArgsLossy [cmd|echo {name}|]
+-- ["foo bar; rm -rf /"]
 --
 -- Interpolation also works inside a word:
 --
--- > ghci> let branch = "main" :: Text
--- > ghci> cmdArgsLossy [cmd|git fetch origin +refs/heads/{branch}:refs/remotes/origin/{branch}|]
--- > ["fetch","origin","+refs/heads/main:refs/remotes/origin/main"]
+-- >>> let branch = "main" :: Text
+-- >>> cmdArgsLossy [cmd|git fetch origin +refs/heads/{branch}:refs/remotes/origin/{branch}|]
+-- ["fetch","origin","+refs/heads/main:refs/remotes/origin/main"]
 --
 -- === Argument spreading: @{var...}@
 --
 -- Lists, @Maybe@, and @NonEmpty@ do not implement 'ToArg'. To splice 0..N
 -- arguments, write @{var...}@ as a standalone unquoted token ('ToArgs'):
 --
--- > ghci> let flags = ["-n", "-E"] :: [Text]
--- > ghci> let color = Just "--color=never" :: Maybe Text
--- > ghci> cmdArgsLossy [cmd|grep {color...} {flags...} -- pattern file.txt|]
--- > ["--color=never","-n","-E","--","pattern","file.txt"]
--- > ghci> let noColor = Nothing :: Maybe Text
--- > ghci> cmdArgsLossy [cmd|grep {noColor...} -- pattern file.txt|]
--- > ["--","pattern","file.txt"]
+-- >>> let flags = ["-n", "-E"] :: [Text]
+-- >>> let color = Just "--color=never" :: Maybe Text
+-- >>> cmdArgsLossy [cmd|grep {color...} {flags...} -- pattern file.txt|]
+-- ["--color=never","-n","-E","--","pattern","file.txt"]
+-- >>> let noColor = Nothing :: Maybe Text
+-- >>> cmdArgsLossy [cmd|grep {noColor...} -- pattern file.txt|]
+-- ["--","pattern","file.txt"]
 --
 -- Separating 'ToArg' from 'ToArgs' avoids two Haskell pitfalls: 'String'
 -- (@[Char]@) cannot accidentally split into single-character arguments, and a
@@ -279,7 +289,7 @@ import Shell.Process (
 -- > case outExitCode out of
 -- >   0 -> pure Nothing
 -- >   1 -> pure (Just (outStdout out))
--- >   n -> throwError (CmdFailed "diff" n "" "diff failed")
+-- >   n -> throwError (fromCmdError (CmdFailed "diff" n "" "diff failed"))
 --
 -- === Ad-hoc JSON field access
 --
@@ -395,22 +405,24 @@ import Shell.Process (
 --   delete it recursively on scope exit.
 --
 -- Existence checks ('Shell.FS.pathExists', 'Shell.FS.fileExists', 'Shell.FS.dirExists') require
--- only @(MonadShell m, MonadIO m)@ and work directly inside 'sh'. Fallible
--- operations ('Shell.FS.readText', 'Shell.FS.writeText', 'Shell.FS.readBytes', 'Shell.FS.writeBytes',
--- 'Shell.FS.listDir', 'Shell.FS.createDir', 'Shell.FS.copyFile', 'Shell.FS.removePath') report errors
--- in @MonadError FsError@. Inside 'sh' (whose error type is 'CmdError'), lift
--- them with 'Shell.FS.fsWith' or handle them locally with 'Shell.FS.tryFs':
+-- only @(MonadShell m, MonadIO m)@. Fallible operations ('Shell.FS.readText',
+-- 'Shell.FS.writeText', 'Shell.FS.readBytes', 'Shell.FS.writeBytes',
+-- 'Shell.FS.listDir', 'Shell.FS.createDir', 'Shell.FS.copyFile',
+-- 'Shell.FS.removePath') require @(MonadError e m, Shell.FS.AsFsError e)@, so
+-- they work directly inside 'sh' (whose t'ShellError' implements both
+-- 'AsCmdError' and 'Shell.FS.AsFsError'). Handle individual filesystem errors
+-- locally with 'Shell.FS.tryFs', or map into custom error types that do not
+-- implement 'Shell.FS.AsFsError' with 'Shell.FS.fsWith':
 --
 -- > import Data.Text (Text)
 -- > import Shell
 -- > import Shell.FS qualified as FS
--- > import Shell.Process (sh)
+-- > import Shell.Process (ShellError, sh)
 -- >
--- > writeVersion :: FilePath -> Text -> IO (Either CmdError (Either FS.FsError Text))
+-- > writeVersion :: FilePath -> Text -> IO (Either ShellError (Either FS.FsError Text))
 -- > writeVersion dir ver = sh $ withCwd dir $ do
 -- >   prev <- FS.tryFs (FS.readText "VERSION")
--- >   FS.fsWith (CmdSpawnError "fs" . FS.formatFsError) $
--- >     FS.writeText "VERSION" (ver <> "\n")
+-- >   FS.writeText "VERSION" (ver <> "\n")
 -- >   pure prev
 
 -- $control-flow
@@ -432,7 +444,7 @@ import Shell.Process (
 -- * 'earlyReturn' runs an @ExceptT r m r@ block where @throwError value@ exits
 --   the block immediately with @value@:
 --
--- > repoState :: (MonadShell m, MonadError CmdError m) => m Text
+-- > repoState :: (MonadShell m, MonadError e m, AsCmdError e) => m Text
 -- > repoState = earlyReturn $ do
 -- >   inRepo <- lift (check [cmd|git rev-parse --is-inside-work-tree|])
 -- >   unless inRepo (throwError "not-a-repo")
@@ -468,9 +480,12 @@ import Shell.Process (
 -- with 'runShell' (or 'runShellTrace') from "Shell.Process". Outer
 -- @MonadReader@, @MonadError@, and @MonadState@ constraints pass through
 -- t'ShellT' automatically, so 'withCwd', 'withDefaultTimeout', "Shell.FS",
--- 'runWith', and 'ask' all work without changing @App@:
+-- 'runWith', and 'ask' all work without changing @App@. (If you implement
+-- 'AsCmdError' and 'Shell.FS.AsFsError' for @AppError@, you can call 'run',
+-- 'run_', and "Shell.FS" directly without 'runWith' or 'Shell.FS.fsWith'.)
 --
--- > import Control.Monad.Reader (ask)
+-- > import Control.Monad.Except (ExceptT)
+-- > import Control.Monad.Reader (ReaderT, ask)
 -- > import Data.Text (Text)
 -- > import Shell
 -- > import Shell.Process (runShell)
@@ -479,10 +494,11 @@ import Shell.Process (
 -- > type App = ReaderT Config (ExceptT AppError IO)
 -- >
 -- > stageFiles :: FilePath -> [OsPath] -> App Text
--- > stageFiles repo files = runShell $ withCwd repo $ withDefaultTimeout 60 $ do
+-- > stageFiles repo files = runShell $ withCwd repo $ do
 -- >   cfg <- ask
--- >   runWith_ AppCmdErr [cmd|git add -- {files...}|]
--- >   runWith @Text AppCmdErr [cmd|git rev-parse HEAD|]
+-- >   withDefaultTimeout (cfgTimeout cfg) $ do
+-- >     runWith_ AppCmdErr [cmd|git add -- {files...}|]
+-- >     runWith @Text AppCmdErr [cmd|git rev-parse HEAD|]
 --
 -- In monads without @MonadError@ (such as @RIO@), use 'tryRun' \/ 'tryCheck'
 -- inside 'runShell', or run a local 'ExceptT' block and throw the 'CmdError'
@@ -625,11 +641,11 @@ import Shell.Process (
 -- > import Data.Text (Text)
 -- > import Shell
 -- > import Shell.FS qualified as FS
--- > import Shell.Process (sh)
+-- > import Shell.Process (ShellError, sh)
 -- >
--- > topWords :: Int -> FilePath -> IO (Either CmdError [Text])
+-- > topWords :: Int -> FilePath -> IO (Either ShellError [Text])
 -- > topWords n path = sh $ withDefaultEnv "LC_ALL" "C" $ do
--- >   input <- FS.fsWith (CmdSpawnError "fs" . FS.formatFsError) (FS.readBytes path)
+-- >   input <- FS.readBytes path
 -- >   ranked <-
 -- >     foldM
 -- >       (\bytes stage -> run @ByteString (stage & withStdin bytes))
@@ -661,10 +677,10 @@ import Shell.Process (
 -- > import Data.Text qualified as Text
 -- > import Shell
 -- > import Shell.FS qualified as FS
--- > import Shell.Process (sh)
+-- > import Shell.Process (ShellError, sh)
 -- > import System.FilePath (takeExtension)
 -- >
--- > countByExtension :: FilePath -> IO (Either CmdError [(String, Int)])
+-- > countByExtension :: FilePath -> IO (Either ShellError [(String, Int)])
 -- > countByExtension repo = sh $ withCwd repo $ do
 -- >   NullSeparated files <- run @(NullSeparated [OsPath]) [cmd|git ls-files -z|]
 -- >   counts <- foldM addFile Map.empty files
@@ -678,7 +694,7 @@ import Shell.Process (
 -- Check out a commit into a temporary git worktree and run the test suite
 -- against it without touching your current working tree. 'Shell.FS.withTempDir' and
 -- 'bracket' remove the worktree and directory whether the tests pass, fail
--- with 'CmdError', or are interrupted with @Ctrl-C@:
+-- with t'ShellError', or are interrupted with @Ctrl-C@:
 --
 -- > {-# LANGUAGE OverloadedStrings, QuasiQuotes #-}
 -- >
@@ -690,10 +706,10 @@ import Shell.Process (
 -- > import Data.Text (Text)
 -- > import Shell
 -- > import Shell.FS qualified as FS
--- > import Shell.Process (shTrace)
+-- > import Shell.Process (ShellError, shTrace)
 -- >
 -- > withGitWorktree
--- >   :: (MonadShell m, MonadError CmdError m, MonadIO m, MonadMask m)
+-- >   :: (MonadShell m, MonadError e m, AsCmdError e, MonadIO m, MonadMask m)
 -- >   => Text -> (FilePath -> m a) -> m a
 -- > withGitWorktree ref use =
 -- >   FS.withTempDir "hshell-wt-" $ \tmpDir ->
@@ -702,7 +718,7 @@ import Shell.Process (
 -- >       (\dir -> void (tryRun @() [cmd|git worktree remove --force -- {dir}|]))
 -- >       use
 -- >
--- > testCommit :: FilePath -> Text -> IO (Either CmdError Text)
+-- > testCommit :: FilePath -> Text -> IO (Either ShellError Text)
 -- > testCommit repo ref =
 -- >   shTrace $ withCwd repo $ withDefaultTimeout 300 $
 -- >     withGitWorktree ref $ \wtDir ->

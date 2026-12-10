@@ -32,7 +32,7 @@ import GHC.Foreign qualified as Foreign
 import GHC.IO.Encoding (getForeignEncoding)
 import Shell
 import Shell.FS qualified as FS
-import Shell.Process (localProcessRunner, runShell, sh)
+import Shell.Process (ShellError (..), formatShellError, localProcessRunner, runShell, sh, shRun)
 import System.Directory (canonicalizePath, createDirectory, doesDirectoryExist)
 import System.Environment (getExecutablePath)
 import System.FilePath ((</>))
@@ -372,7 +372,7 @@ line2'
           sh $
             nest
               relLeft
-              (\k -> when (k == failAt) (throwE (CmdFailed "step" 1 "" "")))
+              (\k -> when (k == failAt) (throwE (ShellCmdError (CmdFailed "step" 1 "" ""))))
               1
         gotLeft <- readIORef relLeft
 
@@ -591,8 +591,8 @@ line2'
         ttyFail `shouldSatisfy` isLeft
         ttyTimeout <- sh (runInteractive ([cmd|{exe} __hshell_child__ sleep 10|] & withTimeout 1))
         case ttyTimeout of
-          Left (CmdTimeout _ 1) -> pure ()
-          other -> expectationFailure ("expected CmdTimeout 1 for inheritStdio, got: " <> show other)
+          Left (ShellCmdError (CmdTimeout _ 1)) -> pure ()
+          other -> expectationFailure ("expected ShellCmdError (CmdTimeout _ 1) for inheritStdio, got: " <> show other)
 
     it "supports composable observability middlewares around localProcessRunner" $
       withSystemTempDirectory "shell-obs-" $ \root -> do
@@ -642,11 +642,36 @@ line2'
         runShell (tryRun @Text [cmd|{exe} __hshell_child__ echo ok|]) `shouldReturn` Right "ok"
         tryFail <- runShell (tryRun @() [cmd|{exe} __hshell_child__ exit 1|])
         tryFail `shouldSatisfy` isLeft
-        -- CmdError and FsError implement Exception with formatted displayException
+        -- One-shot shRun executes a single Cmd directly in MonadIO and returns Either CmdError a
+        shRun @Text [cmd|{exe} __hshell_child__ echo oneshot|] `shouldReturn` Right "oneshot"
+        shRunFail <- shRun @() [cmd|{exe} __hshell_child__ exit 3|]
+        case shRunFail of
+          Left (CmdFailed _ 3 _ _) -> pure ()
+          other -> expectationFailure ("expected CmdFailed 3 from shRun, got: " <> show other)
+        -- Custom AppError implementing AsCmdError & AsFsError calls run and Shell.FS directly
+        let customErrApp :: ExceptT CustomAppErr IO Text
+            customErrApp = runShell $ withCwd canonRoot $ do
+              FS.writeText "custom.txt" "via-as-error"
+              out <- run @Text [cmd|{exe} __hshell_child__ cat-file custom.txt|]
+              pure out
+        runExceptT customErrApp `shouldReturn` Right "via-as-error"
+        customFsFail <- runExceptT (runShell (withCwd canonRoot (FS.readText "absent.txt")) :: ExceptT CustomAppErr IO Text)
+        case customFsFail of
+          Left (CustomFsErr err) -> FS.fsOp err `shouldBe` "readText"
+          other -> expectationFailure ("expected CustomFsErr, got: " <> show other)
+        customCmdFail <- runExceptT (runShell (run_ [cmd|{exe} __hshell_child__ exit 7|]) :: ExceptT CustomAppErr IO ())
+        case customCmdFail of
+          Left (CustomCmdErr (CmdFailed _ 7 _ _)) -> pure ()
+          other -> expectationFailure ("expected CustomCmdErr (CmdFailed _ 7), got: " <> show other)
+        -- CmdError, FsError, and ShellError implement Exception with formatted displayException
         let sampleCmdErr = CmdSpawnError "tool" "not found"
             sampleFsErr = FS.FsError "readBytes" (osFromText "missing.txt") "no such file"
+            sampleShCmdErr = ShellCmdError sampleCmdErr
+            sampleShFsErr = ShellFsError sampleFsErr
         displayException sampleCmdErr `shouldBe` Text.unpack (formatCmdError sampleCmdErr)
         displayException sampleFsErr `shouldBe` Text.unpack (FS.formatFsError sampleFsErr)
+        displayException sampleShCmdErr `shouldBe` Text.unpack (formatShellError sampleShCmdErr)
+        displayException sampleShFsErr `shouldBe` Text.unpack (formatShellError sampleShFsErr)
 
     it "preserves lexical precedence (per-command > inner scope > outer scope) across sh and custom mySh" $
       withSystemTempDirectory "shell-scope-" $ \root -> do
@@ -800,7 +825,6 @@ line2'
         exe <- getExecutablePath
         canonRoot <- canonicalizePath root
         -- Run FS and shell commands seamlessly together inside a single sh $ withCwd block
-        let liftFs = FS.fsWith (CmdSpawnError "fs" . FS.formatFsError)
         res <-
           sh $
             withCwd canonRoot $ do
@@ -811,26 +835,24 @@ line2'
               -- Write inside nested relative withCwd and immediately read via child helper
               (catOut, existsFile, existsDir, entries, copiedText, badUtf8Res, existsAfterRemove) <-
                 withCwd "packages/app" $ do
-                  liftFs (FS.writeText "VERSION" "1.2.3\n")
+                  FS.writeText "VERSION" "1.2.3\n"
                   catVersion <- run @Text [cmd|{exe} __hshell_child__ cat-file VERSION|]
                   ef <- FS.fileExists "VERSION"
                   ed <- FS.dirExists "."
-                  liftFs $ do
-                    FS.createDir "nested/sub"
-                    FS.copyFile "VERSION" "nested/sub/VERSION.bak"
-                    FS.writeBytes "raw.bin" (BS.pack [0xff, 0xfe, 0x00])
+                  FS.createDir "nested/sub"
+                  FS.copyFile "VERSION" "nested/sub/VERSION.bak"
+                  FS.writeBytes "raw.bin" (BS.pack [0xff, 0xfe, 0x00])
                   badUtf8 <- FS.tryFs (FS.readText "raw.bin")
-                  copied <- liftFs (FS.readText "nested/sub/VERSION.bak")
-                  dirEntries <- liftFs (FS.listDir ".")
-                  liftFs $ do
-                    FS.removePath "nested"
-                    FS.removePath "never-existed"
+                  copied <- FS.readText "nested/sub/VERSION.bak"
+                  dirEntries <- FS.listDir "."
+                  FS.removePath "nested"
+                  FS.removePath "never-existed"
                   stillThere <- FS.pathExists "nested"
                   pure (catVersion, ef, ed, dirEntries, copied, badUtf8, stillThere)
 
               -- Verify absolute path bypasses withCwd
               let absTarget = canonRoot </> "top.txt"
-              withCwd "packages/app" $ liftFs (FS.writeText absTarget "at-root")
+              withCwd "packages/app" $ FS.writeText absTarget "at-root"
               topExists <- FS.fileExists "top.txt"
 
               pure (catOut, existsFile, existsDir, entries, copiedText, badUtf8Res, existsAfterRemove, topExists)
@@ -847,6 +869,12 @@ line2'
             existsAfterRemove `shouldBe` False
             topExists `shouldBe` True
 
+        -- Direct FS failure inside sh produces Left (ShellFsError ...)
+        fsFailRes <- sh $ withCwd canonRoot $ FS.readText "never-created.txt"
+        case fsFailRes of
+          Left (ShellFsError err) -> FS.fsOp err `shouldBe` "readText"
+          other -> expectationFailure ("expected Left ShellFsError, got: " <> show other)
+
         -- Verify fsWith maps FsError cleanly into a custom domain error type
         let customApp :: ExceptT Text (ShellT IO) Text
             customApp =
@@ -855,27 +883,26 @@ line2'
         mappedErr <- runShellT localProcessRunner (runExceptT customApp)
         mappedErr `shouldSatisfy` isLeft
 
-    it "creates and cleans up temporary directories with Shell.FS.withTempDir on normal exit, CmdError, and IO exception" $ do
+    it "creates and cleans up temporary directories with Shell.FS.withTempDir on normal exit, ShellError, and IO exception" $ do
       exe <- getExecutablePath
-      let liftFs = FS.fsWith (CmdSpawnError "fs" . FS.formatFsError)
 
       -- Normal exit: dir exists inside block, removed after block
       dirRef1 <- newIORef ("" :: FilePath)
       res1 <- sh $ FS.withTempDir "hshell-test-" $ \tmpDir -> do
         liftIO (writeIORef dirRef1 tmpDir)
         withCwd tmpDir $ do
-          liftFs (FS.writeText "nested/hello.txt" "world")
+          FS.writeText "nested/hello.txt" "world"
           run @Text [cmd|{exe} __hshell_child__ cat-file nested/hello.txt|]
       res1 `shouldBe` Right "world"
       d1 <- readIORef dirRef1
       doesDirectoryExist d1 `shouldReturn` False
 
-      -- ExceptT CmdError short-circuit: still cleans up temp dir
+      -- ExceptT ShellError short-circuit: still cleans up temp dir
       dirRef2 <- newIORef ("" :: FilePath)
       res2 <- sh $ FS.withTempDirOs "hshell-fail-" $ \tmpOs -> do
         liftIO (writeIORef dirRef2 (Text.unpack (osToTextLossy tmpOs)))
         withCwdOs tmpOs $ do
-          liftFs (FS.writeText "marker.txt" "x")
+          FS.writeText "marker.txt" "x"
           run_ [cmd|{exe} __hshell_child__ exit 1|]
       res2 `shouldSatisfy` isLeft
       d2 <- readIORef dirRef2
@@ -976,12 +1003,11 @@ line2'
     it "round-trips Unicode (CJK) paths, env, and files across platforms (and fails closed for non-ASCII argv under LC_ALL=C)" $
       withSystemTempDirectory "shell-unicode-" $ \root -> do
         exe <- getExecutablePath
-        let liftFs = FS.fsWith (CmdSpawnError "fs" . FS.formatFsError)
         -- Shell.FS, withCwd, and withEnv work with Unicode (CJK) even under Linux LC_ALL=C!
         res <- sh $ withCwd root $ do
-          liftFs (FS.writeText "中文目录/测试.txt" "你好世界\n")
+          FS.writeText "中文目录/测试.txt" "你好世界\n"
           withCwd "中文目录" $ do
-            fromFs <- liftFs (FS.readText "测试.txt")
+            fromFs <- FS.readText "测试.txt"
             fromEnv <- run @Text ([cmd|{exe} __hshell_child__ env GREETING|] & withEnv "GREETING" "你好")
             pure (fromFs, fromEnv)
         res `shouldBe` Right ("你好世界\n", "你好")
@@ -1003,10 +1029,10 @@ line2'
         if canEncodeUtf8Arg
           then procRes `shouldBe` Right "你好世界"
           else case procRes of
-            Left (CmdSpawnError _ detail) ->
+            Left (ShellCmdError (CmdSpawnError _ detail)) ->
               detail `shouldSatisfy` Text.isInfixOf "foreign encoding"
             other ->
-              expectationFailure ("expected CmdSpawnError under ASCII foreign encoding, got: " <> show other)
+              expectationFailure ("expected ShellCmdError (CmdSpawnError ...) under ASCII foreign encoding, got: " <> show other)
 
     it "captures real on-disk non-UTF-8 Linux filenames losslessly via find -print0, reads them via Shell.FS, and fails closed on argv re-spawn" $
       when (Info.os /= "mingw32") $
@@ -1052,3 +1078,14 @@ line2'
             Left err ->
               when (Info.os == "linux") $
                 expectationFailure ("python3 helper failed on Linux: " <> show err)
+
+data CustomAppErr
+  = CustomCmdErr CmdError
+  | CustomFsErr FS.FsError
+  deriving (Eq, Show)
+
+instance AsCmdError CustomAppErr where
+  fromCmdError = CustomCmdErr
+
+instance FS.AsFsError CustomAppErr where
+  fromFsError = CustomFsErr

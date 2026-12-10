@@ -51,7 +51,7 @@ jobs:
         env:
           LC_ALL: C
           LANG: C
-        run: cabal test all --test-show-details=direct --test-option=--match --test-option="non-UTF"
+        run: cabal test hshell-tests --test-show-details=direct --test-option=--match --test-option="non-UTF"
 
       - name: Build Haddock
         if: runner.os == 'Linux'

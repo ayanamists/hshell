@@ -1,3 +1,4 @@
+{-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | Local subprocess execution backed by @System.Process@.
@@ -14,13 +15,16 @@ module Shell.Process (
   runShellTrace,
 
   -- * Script entrypoints
+  ShellError (..),
+  formatShellError,
   Sh,
   sh,
   shTrace,
+  shRun,
 ) where
 
 import Control.Concurrent.Async (concurrently)
-import Control.Exception (IOException, SomeException, catch, finally, onException, throwIO, try)
+import Control.Exception (Exception (..), IOException, SomeException, catch, finally, onException, throwIO, try)
 import Control.Monad (void, when)
 import Control.Monad.Except (ExceptT, MonadError (..), runExceptT)
 import Control.Monad.IO.Class (MonadIO (..))
@@ -39,8 +43,20 @@ import Data.Text.Encoding.Error (lenientDecode)
 import Data.Type.Coercion (coerceWith)
 import GHC.Foreign qualified as Foreign
 import GHC.IO.Encoding (getForeignEncoding)
-import Shell (Runner, ShellT, runShellT, traceToStderr)
-import Shell.Cmd (Cmd (..), CmdError (..), CmdOutput (..), OsString, StdioConfig (..), osToText, renderCmd)
+import Shell (Runner, ShellT, runShellT, traceToStderr, tryRun)
+import Shell.Cmd (
+  AsCmdError (..),
+  Cmd (..),
+  CmdError (..),
+  CmdOutput (..),
+  FromResult,
+  OsString,
+  StdioConfig (..),
+  formatCmdError,
+  osToText,
+  renderCmd,
+ )
+import Shell.FS (AsFsError (..), FsError, formatFsError)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
 import System.Info qualified as Info
@@ -78,25 +94,63 @@ runShell = runShellT (liftIO . localProcessRunner)
 runShellTrace :: (MonadIO m) => ShellT m a -> m a
 runShellTrace = runShellT (liftIO . traceToStderr localProcessRunner)
 
--- | Default scripting stack: short-circuits on 'CmdError' over @ShellT IO@.
+-- | Unified script error for 'Sh', embedding both subprocess failures ('CmdError')
+-- and filesystem failures ('FsError').
+--
+-- Because 'ShellError' implements both 'AsCmdError' and 'AsFsError', commands
+-- ('Shell.run', 'Shell.run_', 'Shell.check') and "Shell.FS" operations can be
+-- mixed directly inside 'sh' and 'shTrace' without error-mapping boilerplate.
+data ShellError
+  = -- | Subprocess execution or decoding error.
+    ShellCmdError CmdError
+  | -- | Filesystem error from "Shell.FS".
+    ShellFsError FsError
+  deriving stock (Eq, Show)
+
+-- | Format a t'ShellError' into a single-line message.
+formatShellError :: ShellError -> Text
+formatShellError (ShellCmdError err) = formatCmdError err
+formatShellError (ShellFsError err) = formatFsError err
+
+instance Exception ShellError where
+  displayException = Text.unpack . formatShellError
+
+instance AsCmdError ShellError where
+  fromCmdError = ShellCmdError
+
+instance AsFsError ShellError where
+  fromFsError = ShellFsError
+
+-- | Default scripting stack: short-circuits on t'ShellError' over @ShellT IO@.
 -- Because this is a type alias, all 'Shell.MonadShell', 'Shell.MonadMask',
--- 'MonadError', and 'MonadIO' combinators work directly.
-type Sh = ExceptT CmdError (ShellT IO)
+-- 'MonadError', "Shell.FS", and 'MonadIO' combinators work directly.
+type Sh = ExceptT ShellError (ShellT IO)
 
 -- | Run a 'Sh' script locally via 'localProcessRunner', returning @Left@ on the
--- first 'CmdError'. Shortcut for @runShell . runExceptT@.
+-- first t'ShellError'. Shortcut for @runShell . runExceptT@.
 --
 -- > sh $ withCwd repo $ do
 -- >   sha <- run @Text [cmd|git rev-parse --short HEAD|]
--- >   run_ [cmd|git status --short|]
+-- >   FS.writeText "dist/BUILD_REV" (sha <> "\n")
 -- >   pure sha
-sh :: Sh a -> IO (Either CmdError a)
+sh :: Sh a -> IO (Either ShellError a)
 sh = runShell . runExceptT
 
 -- | Like 'sh', printing each command (@$ ...@) to @stderr@ via 'traceToStderr'.
 -- Shortcut for @runShellTrace . runExceptT@.
-shTrace :: Sh a -> IO (Either CmdError a)
+shTrace :: Sh a -> IO (Either ShellError a)
 shTrace = runShellTrace . runExceptT
+
+-- | Execute a single t'Cmd' directly in any 'MonadIO' via 'localProcessRunner',
+-- decoding stdout with 'FromResult'.
+--
+-- Convenient for GHCi and one-shot commands. For multi-command scripts,
+-- 'Shell.withCwd' scoping, or automatic error short-circuiting, use 'sh' or
+-- 'runShell' instead.
+--
+-- > shRun @Text [cmd|echo hello|]
+shRun :: forall a m. (FromResult a, MonadIO m) => Cmd -> m (Either CmdError a)
+shRun = liftIO . runShell . tryRun @a
 
 -- | Local 'Runner' using @System.Process@.
 --

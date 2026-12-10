@@ -60,6 +60,7 @@ module Shell.Cmd (
   -- * Results and errors
   CmdOutput (..),
   CmdError (..),
+  AsCmdError (..),
   formatCmdError,
   Json (..),
   LossyText (..),
@@ -433,6 +434,18 @@ formatCmdError (CmdDecodeError rendered reason) =
 
 instance Exception CmdError where
   displayException = Text.unpack . formatCmdError
+
+-- | Error types that can embed a 'CmdError'.
+--
+-- Implemented by 'CmdError' itself and by "Shell.Process"'s 'Shell.Process.ShellError'.
+-- Implement this class for your application error type to use 'Shell.run', 'Shell.run_',
+-- 'Shell.check', and 'Shell.runMaybe' directly without 'Shell.runWith'.
+class AsCmdError e where
+  -- | Lift a 'CmdError' into @e@.
+  fromCmdError :: CmdError -> e
+
+instance AsCmdError CmdError where
+  fromCmdError = id
 
 -- | Wrapper for decoding stdout into any 'FromJSON' type.
 newtype Json a = Json {unJson :: a}

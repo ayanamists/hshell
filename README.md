@@ -1,20 +1,20 @@
 # hshell
 
-Subprocess and scripting library for Haskell, extracted from an internal CI-like automation platform.
+An `xshell`-inspired subprocess and scripting library for Haskell, extracted from an internal CI-like automation platform.
 
-Commands are built as pure `Cmd` values with a compile-time `[cmd|...|]` QuasiQuoter and executed directly via `execve` without `/bin/sh -c`. See [`Shell.Tutorial`](src/Shell/Tutorial.hs) for a walkthrough, effect-system integration (`effectful`, `eff`), and worked examples.
+It provides an `mtl`-style interface (`MonadShell`, `ShellT`, classy `AsCmdError`/`AsFsError`) built on a pure `Cmd`/`Runner` core—ready for standalone scripts (`sh`/`shRun`), `mtl` apps, `RIO`, and effect systems (`effectful`, `eff`). Commands are built as pure `Cmd` values with a compile-time `[cmd|...|]` QuasiQuoter and executed directly via `execve` without `/bin/sh -c`. See [`Shell.Tutorial`](src/Shell/Tutorial.hs) for a walkthrough, effect-system integration, and worked examples.
 
 ## Overview
 
 - `[cmd|...|]` tokenizes templates at compile time, splices single values with `{var}` (`ToArg`), spreads `[a]` / `Maybe a` / `NonEmpty a` with `{var...}` (`ToArgs`), and escapes literal braces with `{{` and `}}`.
 - Outputs are decoded by return type (`FromResult`: `()`, `Text`, `[Text]`, `ByteString`, `OsPath`, `NullSeparated [OsPath]`, `Value`, `Json a`). Non-zero exit codes fail with `CmdError` unless you use `check`, `runMaybe`, or `ignoreStatus`.
 - `withCwd`, `withDefaultEnv`, `withDefaultTimeout`, and `withSecretScope` scope defaults lexically without calling `setCurrentDirectory` (`per-command > inner scope > outer scope`).
-- `Shell.FS` provides filesystem operations (`readText`, `writeText`, `readBytes`, `writeBytes`, `listDir`, `createDir`, `copyFile`, `removePath`, `withTempDir`, and existence checks) that follow `withCwd` and return `FsError`.
-- `Shell.Process` isolates local execution (`localProcessRunner`, `runShell` / `runShellTrace`, `Sh` / `sh` / `shTrace`, concurrent stdin/stdout/stderr piping, process-group timeouts, and live/interactive `StdioConfig` via `runLive` / `runInteractive`). Core modules can import only `Shell` so middlewares and pure `State` test runners intercept every command.
+- `Shell.FS` provides filesystem operations (`readText`, `writeText`, `readBytes`, `writeBytes`, `listDir`, `createDir`, `copyFile`, `removePath`, `withTempDir`, and existence checks) that follow `withCwd` and integrate via `AsFsError`.
+- `Shell.Process` isolates local execution (`localProcessRunner`, `runShell` / `runShellTrace`, `Sh` / `ShellError` / `sh` / `shTrace`, one-shot `shRun`, concurrent stdin/stdout/stderr piping, process-group timeouts, and live/interactive `StdioConfig` via `runLive` / `runInteractive`). Core modules can import only `Shell` so middlewares and pure `State` test runners intercept every command.
 
 ## Usage
 
-### Standalone scripts (`sh` / `shTrace`)
+### Standalone scripts (`sh` / `shTrace` / `shRun`)
 
 ```haskell
 {-# LANGUAGE OverloadedStrings, QuasiQuotes #-}
@@ -22,18 +22,17 @@ Commands are built as pure `Cmd` values with a compile-time `[cmd|...|]` QuasiQu
 import Data.Text (Text)
 import Shell
 import Shell.FS qualified as FS
-import Shell.Process (shTrace)
+import Shell.Process (ShellError, shTrace)
 
-buildWithRev :: FilePath -> IO (Either CmdError Text)
+buildWithRev :: FilePath -> IO (Either ShellError Text)
 buildWithRev repo = shTrace $ withCwd repo $ withDefaultTimeout 300 $ do
   runLive [cmd|cabal build all|]
   sha <- run @Text [cmd|git rev-parse --short HEAD|]
-  FS.fsWith (CmdSpawnError "fs" . FS.formatFsError) $
-    FS.writeText "dist/BUILD_REV" (sha <> "\n")
+  FS.writeText "dist/BUILD_REV" (sha <> "\n")
   pure sha
 ```
 
-Use `sh` instead of `shTrace` to run without printing each command to `stderr`.
+Use `sh` instead of `shTrace` to run without printing each command to `stderr`, or `shRun @Text [cmd|...|]` for a one-shot command in any `MonadIO`.
 
 ### Existing `MonadIO` applications
 

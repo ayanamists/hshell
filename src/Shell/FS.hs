@@ -5,11 +5,14 @@
 --
 -- Relative paths resolve against 'Shell.currentCwd' instead of the process-global
 -- working directory; absolute paths stay unchanged. Fallible operations report
--- errors via t'FsError' instead of throwing raw 'IOException's; lift them into
--- another error type with 'fsWith' or handle them locally with 'tryFs'.
+-- errors via 'AsFsError' (so they work directly inside "Shell.Process"'s
+-- 'Shell.Process.Sh' stack as well as any custom error type implementing
+-- 'AsFsError'), or can be handled locally with 'tryFs' or mapped explicitly
+-- with 'fsWith'.
 module Shell.FS (
   -- * Errors
   FsError (..),
+  AsFsError (..),
   formatFsError,
   fsWith,
   tryFs,
@@ -87,6 +90,18 @@ formatFsError err =
 
 instance Exception FsError where
   displayException = Text.unpack . formatFsError
+
+-- | Error types that can embed an t'FsError'.
+--
+-- Implemented by t'FsError' itself and by "Shell.Process"'s 'Shell.Process.ShellError'.
+-- Implement this class for your application error type to call "Shell.FS" operations
+-- directly without 'fsWith'.
+class AsFsError e where
+  -- | Lift an t'FsError' into @e@.
+  fromFsError :: FsError -> e
+
+instance AsFsError FsError where
+  fromFsError = id
 
 -- | Lift a "Shell.FS" action into any @MonadError e@ stack by mapping t'FsError'.
 fsWith :: (MonadError e m) => (FsError -> e) -> ExceptT FsError m a -> m a
@@ -181,21 +196,21 @@ dirExistsOs raw = do
       Right fp -> either (const False) id <$> try @IOException (Dir.doesDirectoryExist fp)
 
 -- | Read raw bytes from a file resolved against 'Shell.withCwd'.
-readBytes :: (MonadShell m, MonadIO m, MonadError FsError m) => FilePath -> m ByteString
+readBytes :: (MonadShell m, MonadIO m, MonadError e m, AsFsError e) => FilePath -> m ByteString
 readBytes = readBytesOs . osFromText . Text.pack
 
 -- | Like 'readBytes', taking an 'OsPath'.
-readBytesOs :: (MonadShell m, MonadIO m, MonadError FsError m) => OsPath -> m ByteString
+readBytesOs :: (MonadShell m, MonadIO m, MonadError e m, AsFsError e) => OsPath -> m ByteString
 readBytesOs raw = do
   (p, fp) <- resolveForIO "readBytes" raw
   runFsIO "readBytes" p (BS.readFile fp)
 
 -- | Write raw bytes to a file resolved against 'Shell.withCwd', creating missing parent directories.
-writeBytes :: (MonadShell m, MonadIO m, MonadError FsError m) => FilePath -> ByteString -> m ()
+writeBytes :: (MonadShell m, MonadIO m, MonadError e m, AsFsError e) => FilePath -> ByteString -> m ()
 writeBytes = writeBytesOs . osFromText . Text.pack
 
 -- | Like 'writeBytes', taking an 'OsPath'.
-writeBytesOs :: (MonadShell m, MonadIO m, MonadError FsError m) => OsPath -> ByteString -> m ()
+writeBytesOs :: (MonadShell m, MonadIO m, MonadError e m, AsFsError e) => OsPath -> ByteString -> m ()
 writeBytesOs raw bytes = do
   (p, fp) <- resolveForIO "writeBytes" raw
   runFsIO "writeBytes" p $ do
@@ -203,32 +218,32 @@ writeBytesOs raw bytes = do
     BS.writeFile fp bytes
 
 -- | Read strictly UTF-8 encoded 'Text' from a file resolved against 'Shell.withCwd'.
-readText :: (MonadShell m, MonadIO m, MonadError FsError m) => FilePath -> m Text
+readText :: (MonadShell m, MonadIO m, MonadError e m, AsFsError e) => FilePath -> m Text
 readText = readTextOs . osFromText . Text.pack
 
 -- | Like 'readText', taking an 'OsPath'.
-readTextOs :: (MonadShell m, MonadIO m, MonadError FsError m) => OsPath -> m Text
+readTextOs :: (MonadShell m, MonadIO m, MonadError e m, AsFsError e) => OsPath -> m Text
 readTextOs raw = do
   (p, fp) <- resolveForIO "readText" raw
   bytes <- runFsIO "readText" p (BS.readFile fp)
   case Text.decodeUtf8' bytes of
-    Left err -> throwError (FsError "readText" p ("invalid UTF-8: " <> Text.pack (show err)))
+    Left err -> throwError (fromFsError (FsError "readText" p ("invalid UTF-8: " <> Text.pack (show err))))
     Right txt -> pure txt
 
 -- | Write UTF-8 encoded 'Text' to a file resolved against 'Shell.withCwd', creating missing parent directories.
-writeText :: (MonadShell m, MonadIO m, MonadError FsError m) => FilePath -> Text -> m ()
+writeText :: (MonadShell m, MonadIO m, MonadError e m, AsFsError e) => FilePath -> Text -> m ()
 writeText = writeTextOs . osFromText . Text.pack
 
 -- | Like 'writeText', taking an 'OsPath'.
-writeTextOs :: (MonadShell m, MonadIO m, MonadError FsError m) => OsPath -> Text -> m ()
+writeTextOs :: (MonadShell m, MonadIO m, MonadError e m, AsFsError e) => OsPath -> Text -> m ()
 writeTextOs raw txt = writeBytesOs raw (Text.encodeUtf8 txt)
 
 -- | List direct entries of a directory (sorted), resolved against 'Shell.withCwd'.
-listDir :: (MonadShell m, MonadIO m, MonadError FsError m) => FilePath -> m [OsPath]
+listDir :: (MonadShell m, MonadIO m, MonadError e m, AsFsError e) => FilePath -> m [OsPath]
 listDir = listDirOs . osFromText . Text.pack
 
 -- | Like 'listDir', taking an 'OsPath'.
-listDirOs :: (MonadShell m, MonadIO m, MonadError FsError m) => OsPath -> m [OsPath]
+listDirOs :: (MonadShell m, MonadIO m, MonadError e m, AsFsError e) => OsPath -> m [OsPath]
 listDirOs raw = do
   (p, fp) <- resolveForIO "listDir" raw
   entries <- runFsIO "listDir" p (Dir.listDirectory fp)
@@ -236,22 +251,22 @@ listDirOs raw = do
   pure (sort osEntries)
 
 -- | Create a directory and any missing parent directories, resolved against 'Shell.withCwd'.
-createDir :: (MonadShell m, MonadIO m, MonadError FsError m) => FilePath -> m ()
+createDir :: (MonadShell m, MonadIO m, MonadError e m, AsFsError e) => FilePath -> m ()
 createDir = createDirOs . osFromText . Text.pack
 
 -- | Like 'createDir', taking an 'OsPath'.
-createDirOs :: (MonadShell m, MonadIO m, MonadError FsError m) => OsPath -> m ()
+createDirOs :: (MonadShell m, MonadIO m, MonadError e m, AsFsError e) => OsPath -> m ()
 createDirOs raw = do
   (p, fp) <- resolveForIO "createDir" raw
   runFsIO "createDir" p (Dir.createDirectoryIfMissing True fp)
 
 -- | Copy a file from @src@ to @dst@ (both resolved against 'Shell.withCwd'),
 -- creating missing parent directories for @dst@.
-copyFile :: (MonadShell m, MonadIO m, MonadError FsError m) => FilePath -> FilePath -> m ()
+copyFile :: (MonadShell m, MonadIO m, MonadError e m, AsFsError e) => FilePath -> FilePath -> m ()
 copyFile src dst = copyFileOs (osFromText (Text.pack src)) (osFromText (Text.pack dst))
 
 -- | Like 'copyFile', taking 'OsPath' arguments.
-copyFileOs :: (MonadShell m, MonadIO m, MonadError FsError m) => OsPath -> OsPath -> m ()
+copyFileOs :: (MonadShell m, MonadIO m, MonadError e m, AsFsError e) => OsPath -> OsPath -> m ()
 copyFileOs rawSrc rawDst = do
   (_, srcFp) <- resolveForIO "copyFile" rawSrc
   (dstP, dstFp) <- resolveForIO "copyFile" rawDst
@@ -261,22 +276,22 @@ copyFileOs rawSrc rawDst = do
 
 -- | Recursively remove a file, symlink, or directory resolved against 'Shell.withCwd'.
 -- Succeeds without error if the path does not exist.
-removePath :: (MonadShell m, MonadIO m, MonadError FsError m) => FilePath -> m ()
+removePath :: (MonadShell m, MonadIO m, MonadError e m, AsFsError e) => FilePath -> m ()
 removePath = removePathOs . osFromText . Text.pack
 
 -- | Like 'removePath', taking an 'OsPath'.
-removePathOs :: (MonadShell m, MonadIO m, MonadError FsError m) => OsPath -> m ()
+removePathOs :: (MonadShell m, MonadIO m, MonadError e m, AsFsError e) => OsPath -> m ()
 removePathOs raw = do
   (p, fp) <- resolveForIO "removePath" raw
   runFsIO "removePath" p (Dir.removePathForcibly fp)
 
-resolveForIO :: (MonadShell m, MonadIO m, MonadError FsError m) => Text -> OsPath -> m (OsPath, FilePath)
+resolveForIO :: (MonadShell m, MonadIO m, MonadError e m, AsFsError e) => Text -> OsPath -> m (OsPath, FilePath)
 resolveForIO op raw = do
   p <- resolvePathOs raw
   eFp <- liftIO (osPathToFilePathIO p)
   case eFp of
     Left err ->
-      throwError (FsError op p ("cannot encode OsPath losslessly for System.Directory: " <> err))
+      throwError (fromFsError (FsError op p ("cannot encode OsPath losslessly for System.Directory: " <> err)))
     Right fp ->
       pure (p, fp)
 
@@ -294,7 +309,7 @@ osPathToFilePathIO p = case coercionToPlatformTypes of
         | Text.any (== '\0') fpTxt -> pure (Left "path contains NUL character")
         | otherwise -> pure (Right (Text.unpack fpTxt))
 
-runFsIO :: (MonadIO m, MonadError FsError m) => Text -> OsPath -> IO a -> m a
+runFsIO :: (MonadIO m, MonadError e m, AsFsError e) => Text -> OsPath -> IO a -> m a
 runFsIO op p action = do
   res <- liftIO (try @IOException action)
-  either (throwError . FsError op p . Text.pack . show) pure res
+  either (throwError . fromFsError . FsError op p . Text.pack . show) pure res
