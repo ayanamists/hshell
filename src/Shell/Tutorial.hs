@@ -544,7 +544,24 @@ import Shell.Process (
 -- prefer not to stack t'ShellT', store a @Runner IO@ and a t'ShellScope'
 -- (initialized with 'emptyShellScope') in @AppEnv@ and implement the three
 -- 'MonadShell' primitives ('execCmdRaw', 'askShellScope', 'localShellScope')
--- directly.
+-- directly:
+--
+-- > data AppEnv = AppEnv
+-- >   { envRunner     :: Runner IO
+-- >   , envShellScope :: ShellScope
+-- >   }
+-- >
+-- > newtype App a = App { runApp :: ReaderT AppEnv IO a }
+-- >   deriving newtype (Functor, Applicative, Monad, MonadIO, MonadReader AppEnv)
+-- >
+-- > instance MonadShell App where
+-- >   execCmdRaw c      = asks envRunner >>= \r -> liftIO (r c)
+-- >   askShellScope     = asks envShellScope
+-- >   localShellScope f = local (\e -> e{envShellScope = f (envShellScope e)})
+-- >
+-- > -- In Main (or tests, swap localProcessRunner for a fake Runner IO):
+-- > runProdApp :: App a -> IO a
+-- > runProdApp app = runReaderT (runApp app) (AppEnv localProcessRunner emptyShellScope)
 --
 -- === 4. Effect systems (@effectful@, @eff@, etc.)
 --

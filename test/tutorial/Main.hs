@@ -5,8 +5,11 @@ module Main (main) where
 
 import Control.Monad (forM_)
 import Control.Monad.Except (runExceptT)
+import Control.Monad.Reader (runReaderT)
 import Control.Monad.Trans.State.Strict (evalState, modify')
+import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.List (dropWhileEnd, isInfixOf, isPrefixOf, stripPrefix)
+import Data.Text (Text)
 import Data.Text qualified as Text
 import Effectful (runPureEff)
 import Effectful.Error.Static (runErrorNoCallStack)
@@ -14,6 +17,7 @@ import EffectfulAdapter qualified
 import FirstCommandExample qualified
 import LineCount qualified
 import OverviewExample qualified
+import ReaderAppExample qualified
 import ReleaseTagTest qualified
 import Shell
 import StageFilesExample qualified
@@ -41,6 +45,7 @@ main = hspec $ do
           , "test/tutorial/EffectfulAdapter.hs"
           , "test/tutorial/WordFreq.hs"
           , "test/tutorial/LineCount.hs"
+          , "test/tutorial/ReaderAppExample.hs"
           , "test/tutorial/WorktreeTest.hs"
           , "test/tutorial/ReleaseTagTest.hs"
           , "test/tutorial/TutorialSnippets.hs"
@@ -153,11 +158,30 @@ main = hspec $ do
         r2 <- WriteVersionExample.writeVersion dir "1.1.0"
         r2 `shouldBe` Right (Right "1.0.0\n")
 
+    it "runs ReaderAppExample.App with a fake Runner IO and lexical scoping (no ShellT)" $ do
+      seenRef <- newIORef ([] :: [Cmd])
+      let fakeRunner :: Runner IO
+          fakeRunner c = do
+            modifyIORef' seenRef (<> [c])
+            pure (Right (CmdOutput 0 "abc123\n" ""))
+          action :: ReaderAppExample.App (Either CmdError Text)
+          action =
+            withCwd "/repo" $
+              withDefaultTimeout 15 $
+                tryRun @Text (mkCmd "git" ["rev-parse", "HEAD"])
+      res <- runReaderT (ReaderAppExample.runApp action) (ReaderAppExample.AppEnv fakeRunner emptyShellScope)
+      res `shouldBe` Right "abc123"
+      seen <- readIORef seenRef
+      map cmdArgsLossy seen `shouldBe` [["rev-parse", "HEAD"]]
+      map (fmap osToTextLossy . cmdCwd) seen `shouldBe` [Just "/repo"]
+      map cmdTimeoutSeconds seen `shouldBe` [Just 15]
+
     it "references all compiled example entrypoints" $ do
       -- Keep all worked-example modules linked so GHC compiles and retains them.
       let _ =
             ( OverviewExample.buildWithRev
             , FirstCommandExample.main
+            , ReaderAppExample.runProdApp
             , StageFilesExample.stageFiles
             , WordFreq.topWords
             , LineCount.countByExtension

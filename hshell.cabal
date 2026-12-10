@@ -109,6 +109,7 @@ test-suite hshell-tutorial-tests
     FirstCommandExample
     LineCount
     OverviewExample
+    ReaderAppExample
     ReleaseTagTest
     StageFilesExample
     TutorialSnippets
