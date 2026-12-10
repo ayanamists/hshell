@@ -14,6 +14,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         ghc: ['9.10']
+        include:
+          - os: ubuntu-latest
+            ghc: '9.12'
 
     steps:
       - uses: actions/checkout@v4
@@ -53,3 +56,7 @@ jobs:
       - name: Build Haddock
         if: runner.os == 'Linux'
         run: cabal haddock all
+
+      - name: Check Hackage package metadata
+        if: runner.os == 'Linux'
+        run: cabal check && cabal sdist

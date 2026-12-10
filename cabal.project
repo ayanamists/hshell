@@ -1,0 +1,12 @@
+packages: .
+
+package hshell
+  ghc-options:
+    -Werror=incomplete-patterns
+    -Werror=incomplete-uni-patterns
+    -Werror=incomplete-record-updates
+    -Werror=x-partial
+    -Werror=partial-fields
+    -Werror=incomplete-record-selectors
+    -Werror=missing-fields
+    -Werror=missing-methods
