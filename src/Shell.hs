@@ -190,7 +190,7 @@ mapCmdMiddleware f next c = next (f c)
 -- precedence @per-command > inner scope > outer scope@.
 class (Monad m) => MonadShell m where
   -- | Execute a command under the active lexical scope.
-  execCmd :: Cmd -> m (Either CmdError CmdOutput)
+  execCmd :: Runner m
   -- | Apply a command modifier for the duration of an inner action.
   localCmd :: (Cmd -> Cmd) -> m a -> m a
   -- | Set or append a virtual working directory for the duration of an inner action.
