@@ -5,7 +5,6 @@
 
 module ShellSpec (spec) where
 
-import Control.Applicative ((<|>))
 import Control.Exception (Exception (..), IOException, SomeException, try)
 import Control.Monad (void, when)
 import Control.Monad.Catch.Pure (runCatchT)
@@ -48,23 +47,22 @@ import Test.Hspec.QuickCheck (prop)
 import Test.QuickCheck
 
 -- ---------------------------------------------------------------------------
--- Pure zero-IO custom MonadShell embedding ShellEnv directly (no ShellT!)
+-- Pure zero-IO custom MonadShell carrying (Runner, ShellScope) (no ShellT!)
 -- ---------------------------------------------------------------------------
 
 newtype PureShell a = PureShell
-  (ReaderT (ShellEnv (State [Cmd])) (State [Cmd]) a)
+  (ReaderT (Runner (State [Cmd]), ShellScope) (State [Cmd]) a)
   deriving newtype (Functor, Applicative, Monad)
 
 instance MonadShell PureShell where
-  execCmd c = PureShell (asks (`shellEnvExec` c) >>= lift)
-  localCmd f (PureShell m) = PureShell (local (shellEnvLocalCmd f) m)
-  localCwd dir (PureShell m) = PureShell (local (shellEnvLocalCwd dir) m)
-  currentCwd = PureShell (asks shellEnvCwd)
+  execCmdRaw c = PureShell (asks fst >>= \r -> lift (r c))
+  askShellScope = PureShell (asks snd)
+  localShellScope f (PureShell m) = PureShell (local (\(r, s) -> (r, f s)) m)
 
 runPureShell :: (Cmd -> Either CmdError CmdOutput) -> PureShell a -> (a, [Cmd])
 runPureShell fn (PureShell m) =
   let runner c = modify' (<> [c]) >> pure (fn c)
-   in runState (runReaderT m (mkShellEnv runner)) []
+   in runState (runReaderT m (runner, emptyShellScope)) []
 
 -- ---------------------------------------------------------------------------
 -- QuickCheck generators
@@ -413,27 +411,31 @@ line2'
       map cmdCwd seen `shouldBe` replicate 3 (Just (osFromText "/repo"))
 
   describe "Monad-agnostic execution, middleware examples & real runners" $ do
-    it "composes pure ShellScope (cwd & command defaults) with per-command > inner > outer precedence" $ do
-      let s0 = emptyShellScope
-          s1 =
-            s0
-              & pushScopeCwd (osFromText "/repo")
-              & pushScopeCmd (\c -> c{cmdTimeoutSeconds = cmdTimeoutSeconds c <|> Just 60})
-              & pushScopeCwd (osFromText "packages")
-              & pushScopeCmd (\c -> c{cmdTimeoutSeconds = cmdTimeoutSeconds c <|> Just 15})
-          cDefault = applyShellScope s1 [cmd|git status|]
-          cRelDir = applyShellScope s1 ([cmd|git status|] & inDir "app" & withTimeout 5)
-          cAbsDir = applyShellScope s1 ([cmd|git status|] & inDir "/tmp/other")
+    it "composes lexical ShellScope (cwd & command defaults) with per-command > inner > outer precedence" $ do
+      let (cwdNow, cmds) =
+            runPureShell (\_ -> Right (okOut "")) $
+              withCwd "/repo" $
+                withDefaultTimeout 60 $
+                  withCwd "packages" $
+                    withDefaultTimeout 15 $ do
+                      _ <- tryRun @() [cmd|git status|]
+                      _ <- tryRun @() ([cmd|git status|] & inDir "app" & withTimeout 5)
+                      _ <- tryRun @() ([cmd|git status|] & inDir "/tmp/other")
+                      currentCwd
       let repoPackages = combineOsPath (osFromText "/repo") (osFromText "packages")
           repoPackagesApp = combineOsPath repoPackages (osFromText "app")
-      shellScopeCwd s1 `shouldBe` Just repoPackages
-      cmdCwd cDefault `shouldBe` Just repoPackages
-      cmdTimeoutSeconds cDefault `shouldBe` Just 15
-      cmdCwd cRelDir `shouldBe` Just repoPackagesApp
-      cmdTimeoutSeconds cRelDir `shouldBe` Just 5
-      cmdCwd cAbsDir `shouldBe` Just (osFromText "/tmp/other")
+      cwdNow `shouldBe` Just repoPackages
+      case cmds of
+        [cDefault, cRelDir, cAbsDir] -> do
+          cmdCwd cDefault `shouldBe` Just repoPackages
+          cmdTimeoutSeconds cDefault `shouldBe` Just 15
+          cmdCwd cRelDir `shouldBe` Just repoPackagesApp
+          cmdTimeoutSeconds cRelDir `shouldBe` Just 5
+          cmdCwd cAbsDir `shouldBe` Just (osFromText "/tmp/other")
+          cmdTimeoutSeconds cAbsDir `shouldBe` Just 15
+        other -> expectationFailure ("expected 3 commands, got: " <> show (length other))
 
-    it "runs a scoped MonadShell workflow in a custom zero-IO ReaderT embedding ShellEnv (no ShellT)" $ do
+    it "runs a scoped MonadShell workflow in a custom zero-IO ReaderT carrying (Runner, ShellScope) (no ShellT)" $ do
       let workflow :: (MonadShell m) => Text -> m (Either CmdError (Text, Bool, Maybe OsPath))
           workflow ref = runExceptT $
             withCwd "/repo" $

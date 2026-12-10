@@ -67,7 +67,7 @@ import Data.Text qualified as Text
 import Data.Text.Encoding qualified as Text
 import Data.Type.Coercion (coerceWith)
 import GHC.Clock (getMonotonicTimeNSec)
-import Shell (MonadShell (..))
+import Shell (MonadShell, currentCwd)
 import Shell.Cmd (OsPath, combineOsPath, osFromText, osToText, osToTextLossy)
 import System.Directory qualified as Dir
 import System.FilePath (takeDirectory, (</>))

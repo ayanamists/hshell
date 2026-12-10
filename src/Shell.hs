@@ -45,8 +45,8 @@
 --   ('runLive', 'runInteractive', t'StdioConfig'). For streaming gigabyte
 --   pipes, use @turtle@, @conduit@, or @streaming@.
 -- * A closed scripting monad: "Shell" exposes 'MonadShell', t'ShellScope',
---   t'ShellEnv', and a thin t'ShellT' adapter instead of locking callers into
---   an @IO@-only monad.
+--   and a thin t'ShellT' adapter instead of locking callers into an @IO@-only
+--   monad.
 module Shell (
   -- * Constructing commands
   QQ.cmd,
@@ -74,6 +74,8 @@ module Shell (
   withCwd,
   withCwdOs,
   withCwdText,
+  currentCwd,
+  localCmd,
   withDefaultEnv,
   withDefaultEnvOs,
   withDefaultEnvs,
@@ -88,18 +90,9 @@ module Shell (
   composeMiddleware,
   mapCmdMiddleware,
   MonadShell (..),
-  ShellScope (..),
+  ShellScope,
   emptyShellScope,
-  applyShellScope,
-  pushScopeCmd,
-  pushScopeCwd,
-  ShellEnv (..),
-  mkShellEnv,
-  shellEnvCwd,
-  shellEnvExec,
-  shellEnvLocalCmd,
-  shellEnvLocalCwd,
-  ShellT (..),
+  ShellT,
   runShellT,
   withMiddleware,
 
@@ -182,38 +175,38 @@ mapCmdMiddleware f next c = next (f c)
 
 -- | Capability for running commands with lexical working-directory and default-option scoping.
 --
--- Use t'ShellT' with a 'Runner', or implement this class on your own @ReaderT@ \/ @RIO@
--- monad by embedding t'ShellEnv'.
+-- Use t'ShellT' with a 'Runner', or implement these three primitives on your own
+-- @ReaderT@ \/ @RIO@ \/ effect monad by carrying a 'Runner' and an opaque
+-- t'ShellScope' (initialized with 'emptyShellScope').
 --
--- An outer @localCmd f1@ runs after an inner @localCmd f2@ (producing @f1 (f2 c)@).
--- Combinators such as 'withCwd', 'withDefaultEnv', and 'withDefaultTimeout' follow the
--- precedence @per-command > inner scope > outer scope@.
+-- Application code should call 'run', 'run_', 'check', 'runMaybe', or 'tryRun'
+-- rather than 'execCmdRaw', so the active t'ShellScope' ('withCwd',
+-- 'withDefaultEnv', 'withDefaultTimeout', 'withSecretScope') is always applied
+-- with @per-command > inner scope > outer scope@ precedence.
 class (Monad m) => MonadShell m where
-  -- | Execute a command under the active lexical scope.
-  execCmd :: Runner m
-  -- | Apply a command modifier for the duration of an inner action.
-  localCmd :: (Cmd -> Cmd) -> m a -> m a
-  -- | Set or append a virtual working directory for the duration of an inner action.
-  localCwd :: OsPath -> m a -> m a
-  -- | Return the active virtual working directory, if any.
-  currentCwd :: m (Maybe OsPath)
+  -- | Low-level execution primitive provided by the underlying monad.
+  -- Prefer 'run', 'check', or 'tryRun', which apply 'askShellScope' first.
+  execCmdRaw :: Runner m
+  -- | Read the active lexical t'ShellScope'.
+  askShellScope :: m ShellScope
+  -- | Run an action under a modified lexical t'ShellScope'.
+  localShellScope :: (ShellScope -> ShellScope) -> m a -> m a
 
 instance (MonadShell m) => MonadShell (ExceptT e m) where
-  execCmd = lift . execCmd
-  localCmd f = mapExceptT (localCmd f)
-  localCwd dir = mapExceptT (localCwd dir)
-  currentCwd = lift currentCwd
+  execCmdRaw = lift . execCmdRaw
+  askShellScope = lift askShellScope
+  localShellScope f = mapExceptT (localShellScope f)
 
 instance (MonadShell m) => MonadShell (ReaderT r m) where
-  execCmd = lift . execCmd
-  localCmd f = mapReaderT (localCmd f)
-  localCwd dir = mapReaderT (localCwd dir)
-  currentCwd = lift currentCwd
+  execCmdRaw = lift . execCmdRaw
+  askShellScope = lift askShellScope
+  localShellScope f = mapReaderT (localShellScope f)
 
--- | Virtual working directory and command defaults carried by lexical scopes.
+-- | Opaque lexical scope carrying the active virtual working directory and
+-- accumulated command default modifiers (@per-command > inner > outer@).
 --
--- Can be stored in @Reader ShellScope@ in effect systems such as @effectful@ or @eff@,
--- or embedded inside t'ShellEnv'.
+-- Initialize with 'emptyShellScope' when embedding directly in a custom
+-- @ReaderT@ \/ @RIO@ environment or @Reader ShellScope@ effect.
 data ShellScope = ShellScope
   { shellScopeCwd :: Maybe OsPath
   , shellScopeMod :: Cmd -> Cmd
@@ -223,16 +216,12 @@ data ShellScope = ShellScope
 emptyShellScope :: ShellScope
 emptyShellScope = ShellScope Nothing id
 
--- | Apply all defaults in a t'ShellScope' to a t'Cmd'.
 applyShellScope :: ShellScope -> Cmd -> Cmd
 applyShellScope = shellScopeMod
 
--- | Push a command modifier onto a t'ShellScope' (@per-command > inner > outer@).
 pushScopeCmd :: (Cmd -> Cmd) -> ShellScope -> ShellScope
 pushScopeCmd f s = s{shellScopeMod = shellScopeMod s . f}
 
--- | Push a relative or absolute working directory onto a t'ShellScope'.
--- Relative paths resolve against any enclosing directory; absolute paths replace it.
 pushScopeCwd :: OsPath -> ShellScope -> ShellScope
 pushScopeCwd dir s =
   let applyCwd c = c{cmdCwd = Just (maybe dir (combineOsPath dir) (cmdCwd c))}
@@ -241,34 +230,10 @@ pushScopeCwd dir s =
         , shellScopeMod = shellScopeMod s . applyCwd
         }
 
--- | Environment holding a 'Runner' and a t'ShellScope'.
---
--- Embed this in an application @ReaderT@ \/ @RIO@ environment to implement 'MonadShell'
--- without adding a t'ShellT' layer.
 data ShellEnv m = ShellEnv
   { shellEnvRunner :: Runner m
   , shellEnvScope :: ShellScope
   }
-
--- | Create a t'ShellEnv' from a 'Runner' and 'emptyShellScope'.
-mkShellEnv :: Runner m -> ShellEnv m
-mkShellEnv runner = ShellEnv runner emptyShellScope
-
--- | Active virtual working directory in a t'ShellEnv'.
-shellEnvCwd :: ShellEnv m -> Maybe OsPath
-shellEnvCwd = shellScopeCwd . shellEnvScope
-
--- | Execute a t'Cmd' with a t'ShellEnv', applying its active t'ShellScope' first.
-shellEnvExec :: ShellEnv m -> Cmd -> m (Either CmdError CmdOutput)
-shellEnvExec e c = shellEnvRunner e (applyShellScope (shellEnvScope e) c)
-
--- | Update a t'ShellEnv' with a command modifier (for implementing 'localCmd').
-shellEnvLocalCmd :: (Cmd -> Cmd) -> ShellEnv m -> ShellEnv m
-shellEnvLocalCmd f e = e{shellEnvScope = pushScopeCmd f (shellEnvScope e)}
-
--- | Update a t'ShellEnv' with a virtual working directory (for implementing 'localCwd').
-shellEnvLocalCwd :: OsPath -> ShellEnv m -> ShellEnv m
-shellEnvLocalCwd dir e = e{shellEnvScope = pushScopeCwd dir (shellEnvScope e)}
 
 -- | Reader transformer providing 'MonadShell' over any monad @m@ using a 'Runner'.
 newtype ShellT m a = ShellT {unShellT :: ReaderT (ShellEnv m) m a}
@@ -278,10 +243,10 @@ instance MonadTrans ShellT where
   lift = ShellT . lift
 
 instance (Monad m) => MonadShell (ShellT m) where
-  execCmd c = ShellT (asks (`shellEnvExec` c) >>= lift)
-  localCmd f (ShellT m) = ShellT (local (shellEnvLocalCmd f) m)
-  localCwd dir (ShellT m) = ShellT (local (shellEnvLocalCwd dir) m)
-  currentCwd = ShellT (asks shellEnvCwd)
+  execCmdRaw c = ShellT (asks shellEnvRunner >>= \r -> lift (r c))
+  askShellScope = ShellT (asks shellEnvScope)
+  localShellScope f (ShellT m) =
+    ShellT (local (\e -> e{shellEnvScope = f (shellEnvScope e)}) m)
 
 instance (MonadError e m) => MonadError e (ShellT m) where
   throwError = lift . throwError
@@ -299,7 +264,7 @@ instance (MonadState s m) => MonadState s (ShellT m) where
 
 -- | Run a t'ShellT' computation with the given 'Runner'.
 runShellT :: Runner m -> ShellT m a -> m a
-runShellT runner (ShellT m) = runReaderT m (mkShellEnv runner)
+runShellT runner (ShellT m) = runReaderT m (ShellEnv runner emptyShellScope)
 
 -- | Wrap the active 'Runner' with a 'Middleware' for the duration of a t'ShellT' block.
 withMiddleware :: Middleware m -> ShellT m a -> ShellT m a
@@ -314,11 +279,20 @@ withCwd dir = withCwdOs (osFromText (Text.pack dir))
 
 -- | Like 'withCwd', taking an 'OsPath'.
 withCwdOs :: (MonadShell m) => OsPath -> m a -> m a
-withCwdOs = localCwd
+withCwdOs dir = localShellScope (pushScopeCwd dir)
 
 -- | Like 'withCwd', taking 'Text'.
 withCwdText :: (MonadShell m) => Text -> m a -> m a
 withCwdText dir = withCwdOs (osFromText dir)
+
+-- | Return the active virtual working directory, if any.
+currentCwd :: (MonadShell m) => m (Maybe OsPath)
+currentCwd = shellScopeCwd <$> askShellScope
+
+-- | Apply a command modifier for the duration of an inner action
+-- (@per-command > inner scope > outer scope@).
+localCmd :: (MonadShell m) => (Cmd -> Cmd) -> m a -> m a
+localCmd f = localShellScope (pushScopeCmd f)
 
 -- | Set a default environment variable for commands in this block.
 -- Inner scopes and per-command 'withEnv' \/ 'unsetEnv' take precedence.
@@ -352,12 +326,17 @@ withDefaultMaxBytes bytes = localCmd (\c -> c{cmdMaxOutputBytes = cmdMaxOutputBy
 withSecretScope :: (MonadShell m) => m a -> m a
 withSecretScope = localCmd secret
 
+execScoped :: (MonadShell m) => Runner m
+execScoped c = do
+  scope <- askShellScope
+  execCmdRaw (applyShellScope scope c)
+
 -- | Execute a command and decode its stdout via 'FromResult', requiring exit code 0
 -- (unless 'ignoreStatus' is set). The result type @a@ is the first type parameter for
 -- concise @TypeApplications@ (e.g. @run \@Text@).
 run :: forall a e m. (MonadShell m, MonadError e m, AsCmdError e, FromResult a) => Cmd -> m a
 run c = do
-  raw <- execCmd c
+  raw <- execScoped c
   either (throwError . fromCmdError) pure (fromResult c raw)
 
 -- | Execute a command, asserting exit code 0 and discarding stdout.
@@ -378,20 +357,20 @@ runInteractive = run_ . inheritStdio
 -- on non-zero exit. Spawn, timeout, and decode errors still raise 'CmdError'.
 runMaybe :: forall a e m. (MonadShell m, MonadError e m, AsCmdError e, FromResult a) => Cmd -> m (Maybe a)
 runMaybe c = do
-  raw <- execCmd c
+  raw <- execScoped c
   either (throwError . fromCmdError) pure (maybeResult c raw)
 
 -- | Execute a command and return 'True' on exit code 0 or 'False' on non-zero exit.
 -- Spawn and timeout errors still raise 'CmdError'.
 check :: (MonadShell m, MonadError e m, AsCmdError e) => Cmd -> m Bool
 check c = do
-  raw <- execCmd c
+  raw <- execScoped c
   either (throwError . fromCmdError) pure (checkResult raw)
 
 -- | Like 'run', mapping 'CmdError' into a custom error type @e@.
 runWith :: forall a e m. (MonadShell m, MonadError e m, FromResult a) => (CmdError -> e) -> Cmd -> m a
 runWith mapErr c = do
-  raw <- execCmd c
+  raw <- execScoped c
   either (throwError . mapErr) pure (fromResult c raw)
 
 -- | Like 'run_', mapping 'CmdError' into a custom error type @e@.
@@ -404,26 +383,26 @@ runMaybeWith
    . (MonadShell m, MonadError e m, FromResult a)
   => (CmdError -> e) -> Cmd -> m (Maybe a)
 runMaybeWith mapErr c = do
-  raw <- execCmd c
+  raw <- execScoped c
   either (throwError . mapErr) pure (maybeResult c raw)
 
 -- | Like 'check', mapping 'CmdError' into a custom error type @e@.
 checkWith :: (MonadShell m, MonadError e m) => (CmdError -> e) -> Cmd -> m Bool
 checkWith mapErr c = do
-  raw <- execCmd c
+  raw <- execScoped c
   either (throwError . mapErr) pure (checkResult raw)
 
 -- | Execute a command and return @Either CmdError a@ without requiring 'MonadError'.
 tryRun :: forall a m. (MonadShell m, FromResult a) => Cmd -> m (Either CmdError a)
-tryRun c = fromResult c <$> execCmd c
+tryRun c = fromResult c <$> execScoped c
 
 -- | Like 'runMaybe', returning @Either CmdError (Maybe a)@ without requiring 'MonadError'.
 tryRunMaybe :: forall a m. (MonadShell m, FromResult a) => Cmd -> m (Either CmdError (Maybe a))
-tryRunMaybe c = maybeResult c <$> execCmd c
+tryRunMaybe c = maybeResult c <$> execScoped c
 
 -- | Like 'check', returning @Either CmdError Bool@ without requiring 'MonadError'.
 tryCheck :: (MonadShell m) => Cmd -> m (Either CmdError Bool)
-tryCheck c = checkResult <$> execCmd c
+tryCheck c = checkResult <$> execScoped c
 
 -- ---------------------------------------------------------------------------
 -- Control flow

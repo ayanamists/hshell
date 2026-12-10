@@ -504,7 +504,8 @@ import Shell.Process (
 -- inside 'runShell', or run a local 'ExceptT' block and throw the 'CmdError'
 -- exception at the boundary (both 'CmdError' and 'Shell.FS.FsError' implement
 -- @Exception@). For full @MonadUnliftIO@ or dependency-injected tests in @RIO@,
--- embed t'ShellEnv' in your @AppEnv@ and implement 'MonadShell' directly.
+-- store a 'Runner' and an opaque t'ShellScope' (initialized with
+-- 'emptyShellScope') in your @AppEnv@ and implement 'MonadShell' directly.
 --
 -- === 3. Middleware-driven and unit-testable services
 --
@@ -540,9 +541,10 @@ import Shell.Process (
 -- >   pure res
 --
 -- If your application already uses @ReaderT AppEnv IO@ or @RIO AppEnv@ and you
--- prefer not to stack t'ShellT', embed a t'ShellEnv' field in @AppEnv@ and
--- delegate 'MonadShell' to 'mkShellEnv', 'shellEnvExec', 'shellEnvLocalCmd',
--- 'shellEnvLocalCwd', and 'shellEnvCwd'.
+-- prefer not to stack t'ShellT', store a @Runner IO@ and a t'ShellScope'
+-- (initialized with 'emptyShellScope') in @AppEnv@ and implement the three
+-- 'MonadShell' primitives ('execCmdRaw', 'askShellScope', 'localShellScope')
+-- directly.
 --
 -- === 4. Effect systems (@effectful@, @eff@, etc.)
 --
@@ -588,8 +590,9 @@ import Shell.Process (
 -- @runPureEff . runShellPure fake@ in tests. The same @ExecCmd@ + @shEff@
 -- pattern works in @hasura\/eff@ (@Control.Effect@). If a function heavily
 -- interleaves shell commands with other @Eff@ operations, you can also store
--- t'ShellScope' directly in @Reader ShellScope@ using 'emptyShellScope',
--- 'applyShellScope', 'pushScopeCmd', and 'pushScopeCwd'.
+-- t'ShellScope' directly in @Reader ShellScope@ (initialized with
+-- 'emptyShellScope') and wire 'execCmdRaw', 'askShellScope', and
+-- 'localShellScope' to @send . ExecCmd@, @ask@, and @local@.
 
 -- $best-practices
 --

@@ -48,7 +48,7 @@ stageFiles repo files = runShell $ withCwd repo $ withDefaultTimeout 60 $ do
   runWith @Text AppCmdErr [cmd|git rev-parse HEAD|]
 ```
 
-Outer `MonadReader`, `MonadError`, and `MonadState` constraints pass through `ShellT` automatically, so `withCwd`, `withDefaultEnv`, `Shell.FS`, and `ask` all work without changing `App`. For monads without `MonadError` (such as `RIO`), use `tryRun` inside `runShell` or embed `ShellEnv` in your environment.
+Outer `MonadReader`, `MonadError`, and `MonadState` constraints pass through `ShellT` automatically, so `withCwd`, `withDefaultEnv`, `Shell.FS`, and `ask` all work without changing `App`. For monads without `MonadError` (such as `RIO`), use `tryRun` inside `runShell`, or carry a `Runner` and `ShellScope` in your environment to implement `MonadShell` directly.
 
 ### Services and pure unit tests (import only `Shell`)
 
