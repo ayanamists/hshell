@@ -15,9 +15,9 @@
 --
 -- * Represent commands as pure t'Cmd' values parsed at compile time by
 --   @[cmd|...|]@ and executed directly via @execve@ without @\/bin\/sh -c@.
--- * Decode command outcomes by return type ('FromResult'), failing on non-zero
---   exit codes by default unless the caller asks for 'Prelude.Bool',
---   @Maybe a@, or 'ignoreStatus'.
+-- * Decode command stdout by return type ('FromResult'), failing on non-zero
+--   exit codes by default unless the caller uses 'check', 'runMaybe', or
+--   'ignoreStatus'.
 -- * Scope working directories and command defaults lexically ('withCwd',
 --   'withDefaultEnv', 'withDefaultTimeout', 'withSecretScope') without
 --   mutating process-global state.
@@ -50,9 +50,15 @@ module Shell (
   run_,
   runLive,
   runInteractive,
+  runMaybe,
+  check,
   runWith,
   runWith_,
+  runMaybeWith,
+  checkWith,
   tryRun,
+  tryRunMaybe,
+  tryCheck,
 
   -- * Lexical scoping
   withCwd,
@@ -326,11 +332,9 @@ withDefaultMaxBytes bytes = localCmd (\c -> c{cmdMaxOutputBytes = cmdMaxOutputBy
 withSecretScope :: (MonadShell m) => m a -> m a
 withSecretScope = localCmd secret
 
--- | Execute a command and decode its output via 'FromResult'.
---
--- Non-zero exit codes raise 'CmdError' unless the result type handles them
--- ('Prelude.Bool', @Maybe a@) or 'ignoreStatus' is set. The result type @a@ is
--- the first type parameter for concise @TypeApplications@ (e.g. @run \@Text@).
+-- | Execute a command and decode its stdout via 'FromResult', requiring exit code 0
+-- (unless 'ignoreStatus' is set). The result type @a@ is the first type parameter for
+-- concise @TypeApplications@ (e.g. @run \@Text@).
 run :: forall a m. (MonadShell m, MonadError CmdError m, FromResult a) => Cmd -> m a
 run c = do
   raw <- execCmd c
@@ -350,6 +354,20 @@ runLive = run_ . inheritOutput
 runInteractive :: (MonadShell m, MonadError CmdError m) => Cmd -> m ()
 runInteractive = run_ . inheritStdio
 
+-- | Execute a command and decode stdout as @Just a@ on exit code 0, or return @Nothing@
+-- on non-zero exit. Spawn, timeout, and decode errors still raise 'CmdError'.
+runMaybe :: forall a m. (MonadShell m, MonadError CmdError m, FromResult a) => Cmd -> m (Maybe a)
+runMaybe c = do
+  raw <- execCmd c
+  either throwError pure (maybeResult c raw)
+
+-- | Execute a command and return 'True' on exit code 0 or 'False' on non-zero exit.
+-- Spawn and timeout errors still raise 'CmdError'.
+check :: (MonadShell m, MonadError CmdError m) => Cmd -> m Bool
+check c = do
+  raw <- execCmd c
+  either throwError pure (checkResult raw)
+
 -- | Like 'run', mapping 'CmdError' into a custom error type @e@.
 runWith :: forall a e m. (MonadShell m, MonadError e m, FromResult a) => (CmdError -> e) -> Cmd -> m a
 runWith mapErr c = do
@@ -360,9 +378,32 @@ runWith mapErr c = do
 runWith_ :: (MonadShell m, MonadError e m) => (CmdError -> e) -> Cmd -> m ()
 runWith_ mapErr = runWith mapErr
 
+-- | Like 'runMaybe', mapping 'CmdError' into a custom error type @e@.
+runMaybeWith
+  :: forall a e m
+   . (MonadShell m, MonadError e m, FromResult a)
+  => (CmdError -> e) -> Cmd -> m (Maybe a)
+runMaybeWith mapErr c = do
+  raw <- execCmd c
+  either (throwError . mapErr) pure (maybeResult c raw)
+
+-- | Like 'check', mapping 'CmdError' into a custom error type @e@.
+checkWith :: (MonadShell m, MonadError e m) => (CmdError -> e) -> Cmd -> m Bool
+checkWith mapErr c = do
+  raw <- execCmd c
+  either (throwError . mapErr) pure (checkResult raw)
+
 -- | Execute a command and return @Either CmdError a@ without requiring 'MonadError'.
 tryRun :: forall a m. (MonadShell m, FromResult a) => Cmd -> m (Either CmdError a)
 tryRun c = fromResult c <$> execCmd c
+
+-- | Like 'runMaybe', returning @Either CmdError (Maybe a)@ without requiring 'MonadError'.
+tryRunMaybe :: forall a m. (MonadShell m, FromResult a) => Cmd -> m (Either CmdError (Maybe a))
+tryRunMaybe c = maybeResult c <$> execCmd c
+
+-- | Like 'check', returning @Either CmdError Bool@ without requiring 'MonadError'.
+tryCheck :: (MonadShell m) => Cmd -> m (Either CmdError Bool)
+tryCheck c = checkResult <$> execCmd c
 
 -- ---------------------------------------------------------------------------
 -- Control flow

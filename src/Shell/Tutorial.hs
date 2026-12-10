@@ -84,7 +84,7 @@ import Shell.Process (
 -- >
 -- > import Data.Text (Text)
 -- > import Shell
--- > import Shell.FS qualified
+-- > import Shell.FS qualified as FS
 -- > import Shell.Process (shTrace)
 -- >
 -- > buildWithRev :: FilePath -> IO (Either CmdError Text)
@@ -124,7 +124,7 @@ import Shell.Process (
 -- > Right "hello"
 -- > ghci> sh $ run @Text [cmd|uname -s|]
 -- > Right "Darwin"
--- > ghci> sh $ run @Bool [cmd|test -f hshell.cabal|]
+-- > ghci> sh $ check [cmd|test -f hshell.cabal|]
 -- > Right True
 --
 -- A standalone executable wraps the same code in @main@ and formats any
@@ -258,19 +258,21 @@ import Shell.Process (
 -- > -- JSON decoded into Aeson Value or any FromJSON type:
 -- > val <- run @Value [cmd|jq -n '{{ok: true, count: 3}}'|]
 -- > Json cfg <- run @(Json MyConfig) [cmd|my-tool dump-config --json|]
--- >
--- > -- Exit-code checks:
--- > isClean <- run @Bool [cmd|git diff --quiet|]
--- > mTag    <- run @(Maybe Text) [cmd|git describe --tags --exact-match|]
 --
--- === How @Bool@ and @Maybe a@ handle errors
+-- === Expected non-zero exits: 'check' and 'runMaybe'
 --
--- @FromResult Bool@ maps exit 0 to @True@ and 'CmdFailed' (non-zero exit) to
--- @False@. @FromResult (Maybe a)@ maps exit 0 to @Just x@ and 'CmdFailed' to
--- @Nothing@. Neither swallows 'CmdSpawnError' (missing binary), 'CmdTimeout',
--- or 'CmdDecodeError'. If @git@ is missing from @PATH@,
--- @run \@Bool [cmd|git diff --quiet|]@ returns @Left (CmdSpawnError ...)@
--- rather than @Right False@.
+-- 'run' and 'run_' always fail on non-zero exit codes (unless 'ignoreStatus'
+-- is set). When a non-zero exit is a normal branch, use 'check' or 'runMaybe'
+-- (and their custom-error variants 'checkWith' and 'runMaybeWith'):
+--
+-- > isClean <- check [cmd|git diff --quiet|]
+-- > mTag    <- runMaybe @Text [cmd|git describe --tags --exact-match|]
+--
+-- 'check' maps exit 0 to @True@ and any non-zero exit to @False@. 'runMaybe'
+-- maps exit 0 to @Just x@ and any non-zero exit to @Nothing@. Neither swallows
+-- 'CmdSpawnError' (missing binary), 'CmdTimeout', or 'CmdDecodeError'. If
+-- @git@ is missing from @PATH@, @check [cmd|git diff --quiet|]@ returns
+-- @Left (CmdSpawnError ...)@ rather than @Right False@.
 --
 -- When you need the numeric exit code directly (for example, @diff@ returns 0
 -- for identical, 1 for differences, and 2 for errors), pair 'ignoreStatus'
@@ -404,7 +406,7 @@ import Shell.Process (
 --
 -- > import Data.Text (Text)
 -- > import Shell
--- > import Shell.FS qualified
+-- > import Shell.FS qualified as FS
 -- > import Shell.Process (sh)
 -- >
 -- > writeVersion :: FilePath -> Text -> IO (Either CmdError (Either FS.FsError Text))
@@ -435,9 +437,9 @@ import Shell.Process (
 --
 -- > repoState :: (MonadShell m, MonadError CmdError m) => m Text
 -- > repoState = earlyReturn $ do
--- >   inRepo <- lift (run @Bool [cmd|git rev-parse --is-inside-work-tree|])
+-- >   inRepo <- lift (check [cmd|git rev-parse --is-inside-work-tree|])
 -- >   unless inRepo (throwError "not-a-repo")
--- >   clean <- lift (run @Bool [cmd|git diff --quiet|])
+-- >   clean <- lift (check [cmd|git diff --quiet|])
 -- >   when clean (throwError "clean")
 -- >   pure "dirty"
 --
@@ -580,8 +582,8 @@ import Shell.Process (
 -- * Do not mix relative @System.Directory@ or @Data.ByteString@ file calls
 --   inside 'withCwd'. Use "Shell.FS" or resolve paths with 'Shell.FS.resolvePath'.
 --   Never call @setCurrentDirectory@.
--- * Use @run \@Bool@ and @run \@(Maybe a)@ for expected non-zero exits instead
---   of 'ignoreStatus', so spawn errors and timeouts still fail.
+-- * Use 'check' and 'runMaybe' for expected non-zero exits instead of
+--   'ignoreStatus', so spawn errors and timeouts still fail.
 -- * Use @NullSeparated [OsPath]@ with @-z@ \/ @-print0@ when listing arbitrary
 --   paths on POSIX, because filenames can contain newlines and non-UTF-8 bytes.
 -- * Mark credential-bearing commands with 'secret' (or 'withSecretScope'), and
@@ -619,7 +621,7 @@ import Shell.Process (
 -- > import Data.ByteString (ByteString)
 -- > import Data.Text (Text)
 -- > import Shell
--- > import Shell.FS qualified
+-- > import Shell.FS qualified as FS
 -- > import Shell.Process (sh)
 -- >
 -- > topWords :: Int -> FilePath -> IO (Either CmdError [Text])
@@ -649,13 +651,13 @@ import Shell.Process (
 -- > module LineCount (countByExtension) where
 -- >
 -- > import Control.Monad (foldM)
--- > import Data.ByteString qualified as BS
+-- > import Data.ByteString.Char8 qualified as BS
 -- > import Data.List (sortOn)
 -- > import Data.Map.Strict qualified as Map
 -- > import Data.Ord (Down (..))
 -- > import Data.Text qualified as Text
 -- > import Shell
--- > import Shell.FS qualified
+-- > import Shell.FS qualified as FS
 -- > import Shell.Process (sh)
 -- > import System.FilePath (takeExtension)
 -- >
@@ -665,16 +667,8 @@ import Shell.Process (
 -- >   counts <- foldM addFile Map.empty files
 -- >   pure (sortOn (Down . snd) (Map.toList counts))
 -- >  where
--- >   addFile acc path = do
--- >     mBytes <- FS.tryFs (FS.readBytesOs path)
--- >     case mBytes of
--- >       Left _ -> pure acc
--- >       Right bs ->
--- >         let ext = case takeExtension (Text.unpack (osToTextLossy path)) of
--- >               "" -> "(none)"
--- >               e -> e
--- >             lineCount = BS.count 0x0a bs
--- >          in pure (Map.insertWith (+) ext lineCount acc)
+-- >   addFile acc path = either (const acc) (\bs -> Map.insertWith (+) ext (BS.count '\n' bs) acc) <$> FS.tryFs (FS.readBytesOs path)
+-- >    where ext = takeExtension (Text.unpack (osToTextLossy path))
 
 -- $example-worktree
 --
@@ -692,7 +686,7 @@ import Shell.Process (
 -- > import Control.Monad.IO.Class (MonadIO)
 -- > import Data.Text (Text)
 -- > import Shell
--- > import Shell.FS qualified
+-- > import Shell.FS qualified as FS
 -- > import Shell.Process (shTrace)
 -- >
 -- > withGitWorktree
@@ -741,8 +735,8 @@ import Shell.Process (
 -- >   withCwd repo $
 -- >     withDefaultEnv "GIT_TERMINAL_PROMPT" "0" $
 -- >       withDefaultTimeout 30 $ do
--- >         unstagedClean <- runWith @Bool TagCmdErr [cmd|git diff --quiet|]
--- >         stagedClean   <- runWith @Bool TagCmdErr [cmd|git diff --cached --quiet|]
+-- >         unstagedClean <- checkWith TagCmdErr [cmd|git diff --quiet|]
+-- >         stagedClean   <- checkWith TagCmdErr [cmd|git diff --cached --quiet|]
 -- >         when (not unstagedClean || not stagedClean) (throwError DirtyWorktree)
 -- >         sha <- runWith @Text TagCmdErr [cmd|git rev-parse --short HEAD|]
 -- >         runWith_ TagCmdErr [cmd|git tag -a -m "Release {version}" {version} {sha}|]

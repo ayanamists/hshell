@@ -1,19 +1,20 @@
 # hshell
 
-Subprocess and scripting glue library for Haskell. See [`Shell.Tutorial`](src/Shell/Tutorial.hs) for a walkthrough and examples.
+Subprocess and scripting library for Haskell, extracted from an internal CI-like automation platform.
 
-## Highlights
+Commands are built as pure `Cmd` values with a compile-time `[cmd|...|]` QuasiQuoter and executed directly via `execve` without `/bin/sh -c`. See [`Shell.Tutorial`](src/Shell/Tutorial.hs) for a walkthrough, effect-system integration (`effectful`, `eff`), and worked examples.
 
-- **Pure data + compile-time `[cmd|...|]` QuasiQuoter**: tokenizes at compile time and invokes executables directly via `execve` (never `/bin/sh -c`). Supports multi-line templates, strict single-arg `{var}` (`ToArg`), explicit spread `{var...}` (`ToArgs` for `[a]`, `Maybe a`, `NonEmpty a` with zero overlapping instances), and `{{` / `}}` literal brace escapes.
-- **Zero Monad hijacking**: the core `Cmd` / `FromResult` / `Runner` layer uses plain `Either CmdError a`. Plug into `mtl` (`ReaderT` / `ExceptT`), `effectful`, `RIO`, or pure in-memory `State` fakes for zero-IO unit tests.
-- **Lexical scoping without global `chdir`**: `withCwd`, `withDefaultEnv`, `withDefaultTimeout`, and `withSecretScope` compose cleanly across nested blocks (`per-command > inner scope > outer scope`), resolving nested relative `withCwd` paths associatively.
-- **Platform-native `OsPath` / `OsString`**: backed by `os-string >= 2.0` with lossless POSIX output decoding (`FromResult OsPath`, `[OsPath]`, `NullSeparated [OsPath]`) and fail-closed `System.Process` bridging.
-- **Virtual-`cwd`-aware `Shell.FS`**: `readText`, `writeText`, `readBytes`, `writeBytes`, `listDir`, `createDir`, `copyFile`, `removePath`, `withTempDir`, and existence queries automatically follow active `withCwd` blocks and return structured `FsError` values.
-- **Isolated local execution (`Shell.Process`)**: kept separate from `Shell` so application code cannot accidentally bypass custom observability or mock runners. Includes concurrent stdin/stdout/stderr piping, orthogonal live/interactive `StdioConfig` (`runLive`, `runInteractive`, `inheritStdin`/`inheritStdout`/`inheritStderr`/`inheritOutput`/`inheritStdio`), process-group timeout cleanup, `Sh` / `sh` / `shTrace`, and direct `MonadIO` helpers (`execIO`, `execIOWith`, `tryExecIO`).
+## Overview
+
+- `[cmd|...|]` tokenizes templates at compile time, splices single values with `{var}` (`ToArg`), spreads `[a]` / `Maybe a` / `NonEmpty a` with `{var...}` (`ToArgs`), and escapes literal braces with `{{` and `}}`.
+- Outputs are decoded by return type (`FromResult`: `()`, `Text`, `[Text]`, `ByteString`, `OsPath`, `NullSeparated [OsPath]`, `Value`, `Json a`). Non-zero exit codes fail with `CmdError` unless you use `check`, `runMaybe`, or `ignoreStatus`.
+- `withCwd`, `withDefaultEnv`, `withDefaultTimeout`, and `withSecretScope` scope defaults lexically without calling `setCurrentDirectory` (`per-command > inner scope > outer scope`).
+- `Shell.FS` provides filesystem operations (`readText`, `writeText`, `readBytes`, `writeBytes`, `listDir`, `createDir`, `copyFile`, `removePath`, `withTempDir`, and existence checks) that follow `withCwd` and return `FsError`.
+- `Shell.Process` isolates local execution (`localProcessRunner`, `Sh` / `sh` / `shTrace`, `execIO*`, concurrent stdin/stdout/stderr piping, process-group timeouts, and live/interactive `StdioConfig` via `runLive` / `runInteractive`). Core modules can import only `Shell` so middlewares and pure `State` test runners intercept every command.
 
 ## Usage
 
-### 1. Standalone scripts (`sh` / `shTrace`)
+### Standalone scripts (`sh` / `shTrace`)
 
 ```haskell
 {-# LANGUAGE OverloadedStrings, QuasiQuotes #-}
@@ -32,9 +33,9 @@ buildWithRev repo = shTrace $ withCwd repo $ withDefaultTimeout 300 $ do
   pure sha
 ```
 
-Use `sh` instead of `shTrace` to run without `set -x` command tracing.
+Use `sh` instead of `shTrace` to run without printing each command to `stderr`.
 
-### 2. Zero-stack-change adoption in an existing `ReaderT Config (ExceptT AppError IO)` app
+### Existing `MonadIO` applications
 
 ```haskell
 import Shell
@@ -48,7 +49,9 @@ stageFiles repo files = do
   execIOWith @Text AppCmdErr ([cmd|git rev-parse HEAD|] & inDir repo)
 ```
 
-### 3. Testable, middleware-driven services (import only `Shell`)
+For monads without `MonadError` (such as `RIO` or `effectful`), use `tryExecIO` or wrap a `Runner` with `ShellT`.
+
+### Services and pure unit tests (import only `Shell`)
 
 ```haskell
 import Shell
@@ -60,11 +63,16 @@ syncBranch repo branch =
     runWith @Text MyCmdErr [cmd|git rev-parse FETCH_HEAD|]
 ```
 
-Supply `localProcessRunner` (with middlewares like `traceToStderr`), a custom observability runner, or a pure `State` fake at the application boundary via `runShellT`.
+Wire `localProcessRunner` (optionally wrapped in middlewares such as `traceToStderr` or `envOverlayMiddleware`) at the entrypoint via `runShellT`, or pass a pure `Runner (State [Cmd])` in unit tests.
 
-## Building & Testing
+## Building and testing
 
 ```bash
 cabal build all
 cabal test all --test-show-details=direct
+cabal haddock all
 ```
+
+## AI disclosure
+
+All code in this repository was generated by LLMs, with human review and revisions by the author.

@@ -65,6 +65,8 @@ module Shell.Cmd (
   LossyText (..),
   NullSeparated (..),
   FromResult (..),
+  checkResult,
+  maybeResult,
   stripSingleTrailingNewline,
 
   -- * Template lexer
@@ -440,7 +442,10 @@ newtype LossyText = LossyText {unLossyText :: Text}
 newtype NullSeparated a = NullSeparated {unNullSeparated :: a}
   deriving stock (Eq, Show, Functor)
 
--- | Return-type-polymorphic decoder for command outcomes.
+-- | Return-type-polymorphic decoder for command stdout.
+--
+-- All instances require exit code 0 (unless 'ignoreStatus' is set). For expected
+-- non-zero exits, use 'checkResult' or 'maybeResult' (e.g. @check@ \/ @runMaybe@ in "Shell").
 --
 -- * @()@: require exit 0, discard stdout.
 -- * 'Text': strict UTF-8, stripping at most one trailing @\\r\\n@ or @\\n@.
@@ -449,8 +454,6 @@ newtype NullSeparated a = NullSeparated {unNullSeparated :: a}
 -- * @[OsString]@ \/ @[OsPath]@: split stdout into lines without UTF-8 loss on POSIX.
 -- * @NullSeparated [OsPath]@: split stdout on @\\0@ bytes without UTF-8 loss on POSIX.
 -- * 'ByteString': raw stdout bytes.
--- * 'Bool': @True@ on exit 0, @False@ on 'CmdFailed'; propagates 'CmdSpawnError' and 'CmdTimeout'.
--- * @Maybe a@: @Just x@ on exit 0, @Nothing@ on 'CmdFailed'; propagates spawn\/timeout\/decode errors.
 -- * 'Value' \/ @Json a@: strict JSON decode of stdout.
 class FromResult a where
   fromResult :: Cmd -> Either CmdError CmdOutput -> Either CmdError a
@@ -492,16 +495,6 @@ instance FromResult [Text] where
    where
     stripCR line = maybe line id (Text.stripSuffix "\r" line)
 
-instance FromResult Bool where
-  fromResult _ (Right _) = Right True
-  fromResult _ (Left CmdFailed{}) = Right False
-  fromResult _ (Left err) = Left err
-
-instance (FromResult a) => FromResult (Maybe a) where
-  fromResult c (Right out) = Just <$> fromResult c (Right out)
-  fromResult _ (Left CmdFailed{}) = Right Nothing
-  fromResult _ (Left err) = Left err
-
 instance FromResult Value where
   fromResult c res = do
     out <- res
@@ -515,6 +508,24 @@ instance (FromJSON a) => FromResult (Json a) where
     case eitherDecodeStrict' (outStdout out) of
       Left err -> Left (CmdDecodeError (renderCmd c) ("invalid JSON: " <> Text.pack err))
       Right val -> Right (Json val)
+
+-- | Interpret a command outcome as 'Bool': 'True' on exit 0, 'False' on non-zero exit
+-- (including an 'ignoreStatus' t'CmdOutput' with non-zero 'outExitCode').
+-- Propagates 'CmdSpawnError' and 'CmdTimeout'.
+checkResult :: Either CmdError CmdOutput -> Either CmdError Bool
+checkResult (Right out) = Right (outExitCode out == 0)
+checkResult (Left CmdFailed{}) = Right False
+checkResult (Left err) = Left err
+
+-- | Interpret a command outcome as @Maybe a@: @Just x@ on exit 0, @Nothing@ on non-zero exit
+-- (including an 'ignoreStatus' t'CmdOutput' with non-zero 'outExitCode').
+-- Propagates 'CmdSpawnError', 'CmdTimeout', and 'CmdDecodeError'.
+maybeResult :: forall a. (FromResult a) => Cmd -> Either CmdError CmdOutput -> Either CmdError (Maybe a)
+maybeResult c (Right out)
+  | outExitCode out == 0 = Just <$> fromResult c (Right out)
+  | otherwise = Right Nothing
+maybeResult _ (Left CmdFailed{}) = Right Nothing
+maybeResult _ (Left err) = Left err
 
 -- | Strip at most one trailing @\\r\\n@ or @\\n@.
 stripSingleTrailingNewline :: Text -> Text

@@ -253,28 +253,31 @@ line2'
          in fromResult @[OsPath] c (Right (okOut joinedLines)) === Right expected
               .&&. fromResult @(NullSeparated [OsPath]) c (Right (okOut joinedNulls)) === Right (NullSeparated expected)
 
-    prop "Bool maps exit 0 -> True, CmdFailed -> False, and preserves spawn/timeout faults" $
+    prop "checkResult maps exit 0 -> True, non-zero (CmdFailed or ignoreStatus) -> False, and preserves spawn/timeout faults" $
       \(Positive code) ->
-        let c = [cmd|test|]
-            failed = CmdFailed "test" code "" ""
+        let failed = CmdFailed "test" code "" ""
+            ignoredFail = CmdOutput code "" ""
             spawnErr = CmdSpawnError "test" "ENOENT"
             timeoutErr = CmdTimeout "test" 5
-         in fromResult @Bool c (Right (okOut "")) === Right True
-              .&&. fromResult @Bool c (Left failed) === Right False
-              .&&. fromResult @Bool c (Left spawnErr) === Left spawnErr
-              .&&. fromResult @Bool c (Left timeoutErr) === Left timeoutErr
+         in checkResult (Right (okOut "")) === Right True
+              .&&. checkResult (Left failed) === Right False
+              .&&. checkResult (Right ignoredFail) === Right False
+              .&&. checkResult (Left spawnErr) === Left spawnErr
+              .&&. checkResult (Left timeoutErr) === Left timeoutErr
 
-    prop "Maybe Text maps exit 0 -> Just, CmdFailed -> Nothing, and preserves spawn/timeout/decode faults" $
+    prop "maybeResult maps exit 0 -> Just, non-zero (CmdFailed or ignoreStatus) -> Nothing, and preserves spawn/timeout/decode faults" $
       \(SafeQuotedText raw) (Positive code) ->
         let t = Text.pack raw
             c = [cmd|test|]
             failed = CmdFailed "test" code "" ""
+            ignoredFail = CmdOutput code "ignored" ""
             timeoutErr = CmdTimeout "test" 10
             badUtf8 = BS.pack [0xff, 0xfe]
-         in fromResult @(Maybe Text) c (Right (okOut (Text.encodeUtf8 (t <> "\n")))) === Right (Just t)
-              .&&. fromResult @(Maybe Text) c (Left failed) === Right Nothing
-              .&&. fromResult @(Maybe Text) c (Left timeoutErr) === Left timeoutErr
-              .&&. isLeft (fromResult @(Maybe Text) c (Right (okOut badUtf8)))
+         in maybeResult @Text c (Right (okOut (Text.encodeUtf8 (t <> "\n")))) === Right (Just t)
+              .&&. maybeResult @Text c (Left failed) === Right Nothing
+              .&&. maybeResult @Text c (Right ignoredFail) === Right Nothing
+              .&&. maybeResult @Text c (Left timeoutErr) === Left timeoutErr
+              .&&. isLeft (maybeResult @Text c (Right (okOut badUtf8)))
 
     prop "Json and Value round-trip arbitrary Map Text Int payloads and (?.) extracts fields" $
       \(pairs :: [(SafeQuotedText, Int)]) ->
@@ -412,7 +415,7 @@ line2'
                 withDefaultEnv "GIT_TERMINAL_PROMPT" "0" $ do
                   cwdNow <- currentCwd
                   sha <- runWith id [cmd|git rev-parse {ref}|]
-                  ok <- runWith id [cmd|git merge-base --is-ancestor {sha} HEAD|]
+                  ok <- checkWith id [cmd|git merge-base --is-ancestor {sha} HEAD|]
                   pure (sha, ok, cwdNow)
           fake c
             | cmdArgsLossy c == ["rev-parse", "main"] = Right (okOut "abc123\n")
@@ -496,13 +499,19 @@ line2'
           liftIO $ bigOut `shouldBe` Right bigPayload
 
           -- Large stdin into an early-exiting process must absorb EPIPE cleanly
-          epipeOk <- tryRun @Bool ([cmd|/usr/bin/true|] & withStdin bigPayload & withTimeout 5)
+          epipeOk <- tryCheck ([cmd|/usr/bin/true|] & withStdin bigPayload & withTimeout 5)
           liftIO $ epipeOk `shouldBe` Right True
 
-          okTrue <- tryRun @Bool [cmd|/usr/bin/true|]
-          okFalse <- tryRun @Bool [cmd|/usr/bin/false|]
+          okTrue <- tryCheck [cmd|/usr/bin/true|]
+          okFalse <- tryCheck [cmd|/usr/bin/false|]
+          okIgnoredFalse <- tryCheck ([cmd|/usr/bin/false|] & ignoreStatus)
+          maybeOk <- tryRunMaybe @Text [cmd|/bin/echo hi|]
+          maybeFail <- tryRunMaybe @Text [cmd|/usr/bin/false|]
           liftIO $ okTrue `shouldBe` Right True
           liftIO $ okFalse `shouldBe` Right False
+          liftIO $ okIgnoredFalse `shouldBe` Right False
+          liftIO $ maybeOk `shouldBe` Right (Just "hi")
+          liftIO $ maybeFail `shouldBe` Right Nothing
 
           timedOut <- tryRun @() ([cmd|/bin/sleep 10|] & withTimeout 1)
           liftIO $ case timedOut of
@@ -595,7 +604,9 @@ line2'
       failed <- runExceptT (runReaderT appFail ())
       failed `shouldSatisfy` isLeft
       runExceptT directCmdErr `shouldReturn` Right "direct-cmderr"
-      tryExecIO @Bool [cmd|/usr/bin/false|] `shouldReturn` Right False
+      tryExecIO @Text [cmd|/bin/echo ok|] `shouldReturn` Right "ok"
+      tryFail <- tryExecIO @() [cmd|/usr/bin/false|]
+      tryFail `shouldSatisfy` isLeft
 
     it "preserves lexical precedence (per-command > inner scope > outer scope) across sh and custom mySh" $
       withSystemTempDirectory "shell-scope-" $ \root -> do
