@@ -5,6 +5,7 @@
 
 module ShellSpec (spec) where
 
+import Control.Applicative ((<|>))
 import Control.Exception (SomeException, try)
 import Control.Monad (void, when)
 import Control.Monad.Catch.Pure (runCatchT)
@@ -44,9 +45,7 @@ newtype PureShell a = PureShell
   deriving newtype (Functor, Applicative, Monad)
 
 instance MonadShell PureShell where
-  execCmd c = PureShell $ do
-    runner <- asks shellEnvRunner
-    lift (runner c)
+  execCmd c = PureShell (asks (`shellEnvExec` c) >>= lift)
   localCmd f (PureShell m) = PureShell (local (shellEnvLocalCmd f) m)
   localCwd dir (PureShell m) = PureShell (local (shellEnvLocalCwd dir) m)
   currentCwd = PureShell (asks shellEnvCwd)
@@ -387,6 +386,24 @@ line2'
       map cmdCwd seen `shouldBe` replicate 3 (Just (osFromText "/repo"))
 
   describe "Monad-agnostic execution, middleware examples & real runners" $ do
+    it "composes pure ShellScope (cwd & command defaults) with per-command > inner > outer precedence" $ do
+      let s0 = emptyShellScope
+          s1 =
+            s0
+              & pushScopeCwd (osFromText "/repo")
+              & pushScopeCmd (\c -> c{cmdTimeoutSeconds = cmdTimeoutSeconds c <|> Just 60})
+              & pushScopeCwd (osFromText "packages")
+              & pushScopeCmd (\c -> c{cmdTimeoutSeconds = cmdTimeoutSeconds c <|> Just 15})
+          cDefault = applyShellScope s1 [cmd|git status|]
+          cRelDir = applyShellScope s1 ([cmd|git status|] & inDir "app" & withTimeout 5)
+          cAbsDir = applyShellScope s1 ([cmd|git status|] & inDir "/tmp/other")
+      shellScopeCwd s1 `shouldBe` Just (osFromText "/repo/packages")
+      cmdCwd cDefault `shouldBe` Just (osFromText "/repo/packages")
+      cmdTimeoutSeconds cDefault `shouldBe` Just 15
+      cmdCwd cRelDir `shouldBe` Just (osFromText "/repo/packages/app")
+      cmdTimeoutSeconds cRelDir `shouldBe` Just 5
+      cmdCwd cAbsDir `shouldBe` Just (osFromText "/tmp/other")
+
     it "runs a scoped MonadShell workflow in a custom zero-IO ReaderT embedding ShellEnv (no ShellT)" $ do
       let workflow :: (MonadShell m) => Text -> m (Either CmdError (Text, Bool, Maybe OsPath))
           workflow ref = runExceptT $

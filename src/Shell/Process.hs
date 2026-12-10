@@ -1,19 +1,20 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | Standalone local subprocess 'Runner' built directly on @System.Process@.
+-- | Local subprocess execution backed by @System.Process@.
 --
--- Separated from 'Shell' intentionally so application code importing 'Shell' cannot
--- accidentally bypass custom observability or mock runners.
--- Import this module explicitly for standalone CLI scripts or direct local execution.
+-- Kept separate from "Shell" so application modules importing only "Shell" cannot
+-- bypass middlewares or test fakes. Import this module in CLI scripts or at the
+-- application entrypoint.
 module Shell.Process (
+  -- * Local runner
   localProcessRunner,
 
-  -- * Concise local multi-step script entrypoints
+  -- * Script entrypoints
   Sh,
   sh,
   shTrace,
 
-  -- * Direct MonadIO entrypoints (zero-stack-change adoption for existing IO apps)
+  -- * Direct IO execution
   execIO,
   execIO_,
   execIOWith,
@@ -51,61 +52,56 @@ import System.Process (
  )
 import System.Timeout (timeout)
 
--- | Convenient local scripting stack: short-circuits on 'CmdError' over a local 'ShellT' 'IO'.
--- Because this is a transparent type alias, all 'Shell.MonadShell', 'Shell.MonadMask',
--- 'MonadError', and 'MonadIO' combinators work directly without wrapping or unwrapping.
+-- | Default scripting stack: short-circuits on 'CmdError' over @ShellT IO@.
+-- Because this is a type alias, all 'Shell.MonadShell', 'Shell.MonadMask',
+-- 'MonadError', and 'MonadIO' combinators work directly.
 type Sh = ExceptT CmdError (ShellT IO)
 
--- | Execute a multi-step shell workflow locally via 'localProcessRunner', short-circuiting
--- on the first 'CmdError'. Composes naturally with 'Shell.withCwd', 'Shell.withDefaultEnv', etc.
+-- | Run a 'Sh' script locally via 'localProcessRunner', returning @Left@ on the
+-- first 'CmdError'.
 --
--- @
--- sh $ withCwd repo $ do
---   sha <- run \@Text [cmd|git rev-parse --short HEAD|]
---   run_ [cmd|git status --short|]
---   pure sha
--- @
+-- > sh $ withCwd repo $ do
+-- >   sha <- run @Text [cmd|git rev-parse --short HEAD|]
+-- >   run_ [cmd|git status --short|]
+-- >   pure sha
 sh :: Sh a -> IO (Either CmdError a)
 sh = runShellT localProcessRunner . runExceptT
 
--- | Like 'sh', additionally tracing every command (@$ ...@) to 'stderr' via 'traceToStderr'.
+-- | Like 'sh', printing each command (@$ ...@) to @stderr@ via 'traceToStderr'.
 shTrace :: Sh a -> IO (Either CmdError a)
 shTrace = runShellT (traceToStderr localProcessRunner) . runExceptT
 
--- | Execute a command directly via 'localProcessRunner' in any @MonadIO@ + @MonadError CmdError@ stack
--- without introducing 'Shell.ShellT' or a 'Shell.MonadShell' instance.
+-- | Run a command via 'localProcessRunner' in any @MonadIO@ + @MonadError CmdError@ monad.
 execIO :: forall a m. (MonadIO m, MonadError CmdError m, FromResult a) => Cmd -> m a
 execIO c = do
   raw <- liftIO (localProcessRunner c)
   either throwError pure (fromResult c raw)
 
--- | Execute a command directly via 'localProcessRunner' for side effects (asserting exit 0).
+-- | Run a command via 'localProcessRunner', asserting exit code 0 and discarding stdout.
 execIO_ :: (MonadIO m, MonadError CmdError m) => Cmd -> m ()
 execIO_ = execIO
 
--- | Execute a command directly via 'localProcessRunner' in an existing application stack
--- (e.g. @ReaderT Config (ExceptT AppError IO)@), mapping 'CmdError' into the domain error @e@
--- instead of throwing an untyped IO exception.
+-- | Run a command via 'localProcessRunner' in any @MonadIO@ + @MonadError e@ monad,
+-- mapping 'CmdError' into @e@.
 execIOWith :: forall a e m. (MonadIO m, MonadError e m, FromResult a) => (CmdError -> e) -> Cmd -> m a
 execIOWith mapErr c = do
   raw <- liftIO (localProcessRunner c)
   either (throwError . mapErr) pure (fromResult c raw)
 
--- | Side-effect variant of 'execIOWith' (asserting exit 0 and mapping failures into @e@).
+-- | Like 'execIOWith', asserting exit code 0 and discarding stdout.
 execIOWith_ :: (MonadIO m, MonadError e m) => (CmdError -> e) -> Cmd -> m ()
 execIOWith_ mapErr = execIOWith mapErr
 
--- | Execute a command directly via 'localProcessRunner' in any 'MonadIO', returning @Either CmdError a@.
+-- | Run a command via 'localProcessRunner' in any 'MonadIO', returning @Either CmdError a@.
 tryExecIO :: forall a m. (MonadIO m, FromResult a) => Cmd -> m (Either CmdError a)
 tryExecIO c = fromResult c <$> liftIO (localProcessRunner c)
 
--- | Direct local subprocess 'Runner' using @System.Process@ with dedicated process groups,
--- async-exception-safe process-group cleanup, optional timeout enforcement, bounded stream
--- capture, and explicit environment delta patching.
+-- | Local 'Runner' using @System.Process@.
 --
--- Fails closed with 'CmdSpawnError' if an 'OsString' argument, program, cwd, or env entry
--- cannot be represented losslessly through @System.Process@'s @String@-based @CreateProcess@
--- (preventing silent truncation by GHC's @getForeignEncoding@).
+-- Supports concurrent stdin\/stdout\/stderr piping, bounded capture, environment
+-- deltas, optional timeouts with process-group cleanup, and t'StdioConfig' stream
+-- inheritance. Fails closed with 'CmdSpawnError' if an 'Shell.Cmd.OsString'
+-- value cannot be represented losslessly for @System.Process@.
 localProcessRunner :: Runner IO
 localProcessRunner c = do
   let rendered = renderCmd c

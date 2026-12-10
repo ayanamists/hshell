@@ -1,8 +1,6 @@
 # hshell
 
-Monad-agnostic, `xshell`-inspired Haskell subprocess and scripting glue.
-
-> **New to `hshell`?** Read the full progressive walkthrough, best practices, and worked examples in [`Shell.Tutorial`](src/Shell/Tutorial.hs) (rendered on Hackage as `Shell.Tutorial`).
+Subprocess and scripting glue library for Haskell. See [`Shell.Tutorial`](src/Shell/Tutorial.hs) for a walkthrough and examples.
 
 ## Highlights
 
@@ -15,27 +13,26 @@ Monad-agnostic, `xshell`-inspired Haskell subprocess and scripting glue.
 
 ## Usage
 
-### 1. Standalone scripts (`sh`)
+### 1. Standalone scripts (`sh` / `shTrace`)
 
 ```haskell
 {-# LANGUAGE OverloadedStrings, QuasiQuotes #-}
 
-import Control.Monad (when)
+import Data.Text (Text)
 import Shell
 import Shell.FS qualified as FS
-import Shell.Process (sh)
+import Shell.Process (shTrace)
 
-release :: FilePath -> Text -> IO (Either CmdError Text)
-release repo tag = sh $ withCwd repo $ withDefaultTimeout 60 $ do
-  run_ [cmd|git fetch --tags origin|]
+buildWithRev :: FilePath -> IO (Either CmdError Text)
+buildWithRev repo = shTrace $ withCwd repo $ withDefaultTimeout 300 $ do
+  runLive [cmd|cabal build all|]
   sha <- run @Text [cmd|git rev-parse --short HEAD|]
-  hasLock <- FS.fileExists "yarn.lock"
-  when hasLock $ run_ [cmd|yarn install --frozen-lockfile|]
-  run_ [cmd|git tag -f {tag} {sha}|]
+  FS.fsWith (CmdSpawnError "fs" . FS.formatFsError) $
+    FS.writeText "dist/BUILD_REV" (sha <> "\n")
   pure sha
 ```
 
-Use `shTrace` instead of `sh` for automatic `set -x` command tracing (respecting `secret` redaction).
+Use `sh` instead of `shTrace` to run without `set -x` command tracing.
 
 ### 2. Zero-stack-change adoption in an existing `ReaderT Config (ExceptT AppError IO)` app
 

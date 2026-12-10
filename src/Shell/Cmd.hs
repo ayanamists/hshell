@@ -2,13 +2,10 @@
 {-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE OverloadedStrings #-}
 
--- | Pure command representation, compile-time-safe template lexer, input\/output DWIM
--- typeclasses, and redaction-aware command rendering.
---
--- This module has zero 'IO' and zero Template Haskell dependencies so it can be tested
--- exhaustively with pure property tests and extracted into a standalone package cleanly.
+-- | Pure command representation, argument and result typeclasses, and template
+-- lexer. Has no 'IO' or Template Haskell dependencies.
 module Shell.Cmd (
-  -- * Platform-native OS strings & lossless codecs
+  -- * OS strings and paths
   OsString,
   OsPath,
   osFromText,
@@ -17,7 +14,7 @@ module Shell.Cmd (
   osToTextLossy,
   combineOsPath,
 
-  -- * Pure command data & modifiers
+  -- * Commands
   StdioConfig (..),
   defaultStdioConfig,
   Cmd (..),
@@ -26,6 +23,8 @@ module Shell.Cmd (
   cmdProgramLossy,
   cmdArgsLossy,
   cmdEnvLossy,
+
+  -- * Command modifiers
   inDir,
   inDirOs,
   inDirText,
@@ -54,11 +53,11 @@ module Shell.Cmd (
   renderCmd,
   shellQuoteArg,
 
-  -- * Input argument DWIM
+  -- * Argument conversion
   ToArg (..),
   ToArgs (..),
 
-  -- * Execution output, error & output DWIM
+  -- * Results and errors
   CmdOutput (..),
   CmdError (..),
   formatCmdError,
@@ -68,7 +67,7 @@ module Shell.Cmd (
   FromResult (..),
   stripSingleTrailingNewline,
 
-  -- * Pure template lexer (used by 'Shell.QQ')
+  -- * Template lexer
   TemplatePart (..),
   TemplateToken (..),
   LexError (..),
@@ -98,25 +97,23 @@ import System.OsString.Internal.Types (
   coercionToPlatformTypes,
  )
 
--- | Platform-native filesystem path alias (identical to @System.OsPath.OsPath@,
--- defined directly over @os-string@ to avoid @filepath@ 1.4 vs 1.5 module conflicts).
+-- | Platform-native filesystem path (alias for 'OsString').
 type OsPath = OsString
 
--- | Encode Unicode 'Text' into a platform-native 'OsString' (UTF-8 on POSIX, UTF-16LE on Windows).
+-- | Encode 'Text' into an 'OsString' (UTF-8 on POSIX, UTF-16LE on Windows).
 osFromText :: Text -> OsString
 osFromText t = case coercionToPlatformTypes of
   Right (_, co) -> coerceWith (sym co) (PosixString (SBS.toShort (Text.encodeUtf8 t)))
   Left (_, co) -> coerceWith (sym co) (WindowsString (SBS.toShort (Text.encodeUtf16LE t)))
 
--- | Wrap raw stdout bytes into an 'OsString'.
--- On POSIX this is 100% lossless (preserving arbitrary non-UTF-8 bytes); on Windows it decodes
--- bytes leniently as UTF-8 into UTF-16LE.
+-- | Wrap raw bytes into an 'OsString'.
+-- Lossless on POSIX; leniently UTF-8 decoded into UTF-16LE on Windows.
 osFromRawBytes :: ByteString -> OsString
 osFromRawBytes bs = case coercionToPlatformTypes of
   Right (_, co) -> coerceWith (sym co) (PosixString (SBS.toShort bs))
   Left _ -> osFromText (Text.decodeUtf8With lenientDecode bs)
 
--- | Strictly decode an 'OsString' into Unicode 'Text'.
+-- | Strictly decode an 'OsString' into 'Text'.
 osToText :: OsString -> Either Text Text
 osToText os = case coercionToPlatformTypes of
   Right (_, co) ->
@@ -125,8 +122,7 @@ osToText os = case coercionToPlatformTypes of
   Left _ ->
     bimap (Text.pack . show) Text.pack (OsString.decodeWith utf8 utf16le os)
 
--- | Lossily decode an 'OsString' into display 'Text' (replaces invalid sequences with @U+FFFD@).
--- Intended for logs, error diagnostics, and human-readable inspection without altering argv bytes.
+-- | Lossily decode an 'OsString' into 'Text', replacing invalid sequences with @U+FFFD@.
 osToTextLossy :: OsString -> Text
 osToTextLossy os = case coercionToPlatformTypes of
   Right (_, co) ->
@@ -134,11 +130,11 @@ osToTextLossy os = case coercionToPlatformTypes of
   Left (_, co) ->
     Text.decodeUtf16LEWith lenientDecode (SBS.fromShort (getWindowsString (coerceWith co os)))
 
--- | Combine a base 'OsPath' with a relative or absolute child 'OsPath' without losing raw bytes.
+-- | Join a base 'OsPath' with a relative or absolute child 'OsPath'.
 --
--- * If the child is empty, returns the base.
--- * If the base is empty or the child is absolute, returns the child.
--- * Otherwise joins them with the platform path separator (avoiding duplicate trailing separators).
+-- * An empty child returns the base.
+-- * An empty base or an absolute child returns the child.
+-- * Otherwise joins them with the platform path separator without duplicating trailing separators.
 combineOsPath :: OsPath -> OsPath -> OsPath
 combineOsPath outer inner = case coercionToPlatformTypes of
   Right (_, co) ->
@@ -173,25 +169,25 @@ combineOsPath outer inner = case coercionToPlatformTypes of
           | otherwise = bOuter <> sep <> bInner
      in coerceWith (sym co) (WindowsString (SBS.toShort combined))
 
--- | Orthogonal standard I\/O wiring policy for local subprocess execution.
--- Defaults to 'defaultStdioConfig' (all streams piped\/captured, safe for services and timeouts).
+-- | Standard I\/O wiring for local subprocess execution.
+-- Defaults to 'defaultStdioConfig' (all streams piped\/captured).
 data StdioConfig = StdioConfig
   { stdioInheritStdin :: Bool
-  -- ^ Inherit parent stdin (ignored when 'cmdStdin' supplies explicit bytes).
+  -- ^ Inherit parent stdin unless 'cmdStdin' supplies explicit bytes.
   , stdioInheritStdout :: Bool
-  -- ^ Stream stdout live to the terminal instead of capturing it into 'outStdout'.
+  -- ^ Inherit parent stdout instead of capturing it into 'outStdout'.
   , stdioInheritStderr :: Bool
-  -- ^ Stream stderr live to the terminal instead of capturing it into 'outStderr'.
+  -- ^ Inherit parent stderr instead of capturing it into 'outStderr'.
   }
   deriving stock (Eq, Show)
 
--- | Default 'StdioConfig': pipe stdin (EOF or 'cmdStdin') and capture stdout & stderr.
+-- | Default t'StdioConfig': pipe stdin (EOF or 'cmdStdin') and capture stdout and stderr.
 defaultStdioConfig :: StdioConfig
 defaultStdioConfig = StdioConfig False False False
 
--- | Self-contained, Monad-agnostic description of an external command invocation.
--- Never invokes @\/bin\/sh -c@; every argument is stored as a platform-native 'OsString'
--- and passed directly via @execve@ argv (preserving non-UTF-8 POSIX bytes losslessly).
+-- | Pure description of an external command invocation.
+-- Commands are executed directly via @execve@ without @\/bin\/sh -c@; program names
+-- and arguments are stored as 'OsString' values.
 data Cmd = Cmd
   { cmdProgram :: OsString
   , cmdArgs :: [OsString]
@@ -202,19 +198,19 @@ data Cmd = Cmd
   , cmdTimeoutSeconds :: Maybe Int
   , cmdMaxOutputBytes :: Maybe Int64
   , cmdSecret :: Bool
-  -- ^ When 'True', 'renderCmd' and diagnostic errors redact all arguments.
+  -- ^ When 'True', 'renderCmd' and errors redact all arguments.
   , cmdIgnoreStatus :: Bool
-  -- ^ When 'True', non-zero exit codes are returned as 'Right' 'CmdOutput' rather than 'CmdFailed'.
+  -- ^ When 'True', non-zero exit codes return 'Right' t'CmdOutput' instead of 'CmdFailed'.
   , cmdStdio :: StdioConfig
-  -- ^ Standard I\/O wiring policy (defaults to 'defaultStdioConfig').
+  -- ^ Standard I\/O wiring (defaults to 'defaultStdioConfig').
   }
   deriving stock (Eq, Show)
 
--- | Construct a plain 'Cmd' from 'Text' with default settings (strict exit-code checking, no shell).
+-- | Construct a t'Cmd' from 'Text' with default settings.
 cmd :: Text -> [Text] -> Cmd
 cmd prog args = cmdOs (osFromText prog) (map osFromText args)
 
--- | Construct a plain 'Cmd' directly from platform-native 'OsString' values (lossless on POSIX).
+-- | Construct a t'Cmd' from raw 'OsString' values.
 cmdOs :: OsString -> [OsString] -> Cmd
 cmdOs prog args =
   Cmd
@@ -230,122 +226,120 @@ cmdOs prog args =
     , cmdStdio = defaultStdioConfig
     }
 
--- | Lossy 'Text' projection of 'cmdProgram' for logs, diagnostics, and UTF-8 test assertions.
+-- | Lossy 'Text' view of 'cmdProgram'.
 cmdProgramLossy :: Cmd -> Text
 cmdProgramLossy = osToTextLossy . cmdProgram
 
--- | Lossy 'Text' projection of 'cmdArgs' for logs, diagnostics, and UTF-8 test assertions.
+-- | Lossy 'Text' view of 'cmdArgs'.
 cmdArgsLossy :: Cmd -> [Text]
 cmdArgsLossy = map osToTextLossy . cmdArgs
 
--- | Lossy 'Text' projection of 'cmdEnv' for logs, diagnostics, and UTF-8 test assertions.
+-- | Lossy 'Text' view of 'cmdEnv'.
 cmdEnvLossy :: Cmd -> [(Text, Maybe Text)]
 cmdEnvLossy = map (\(k, mv) -> (osToTextLossy k, fmap osToTextLossy mv)) . cmdEnv
 
--- | Set the working directory for this command from a 'FilePath'.
+-- | Set the working directory from a 'FilePath'.
 inDir :: FilePath -> Cmd -> Cmd
 inDir dir = inDirOs (osFromText (Text.pack dir))
 
--- | Set the working directory for this command from a lossless 'OsPath'.
+-- | Set the working directory from an 'OsPath'.
 inDirOs :: OsPath -> Cmd -> Cmd
 inDirOs dir c = c{cmdCwd = Just dir}
 
--- | Set the working directory for this command from 'Text'.
+-- | Set the working directory from 'Text'.
 inDirText :: Text -> Cmd -> Cmd
 inDirText dir = inDirOs (osFromText dir)
 
--- | Set or override one environment variable for this command.
+-- | Set or override one environment variable.
 withEnv :: Text -> Text -> Cmd -> Cmd
 withEnv k v = withEnvOs (osFromText k) (osFromText v)
 
--- | Set or override one platform-native 'OsString' environment variable.
+-- | Set or override one 'OsString' environment variable.
 withEnvOs :: OsString -> OsString -> Cmd -> Cmd
 withEnvOs k v c = c{cmdEnv = cmdEnv c <> [(k, Just v)]}
 
--- | Set multiple environment variables for this command.
+-- | Set multiple environment variables.
 withEnvs :: [(Text, Text)] -> Cmd -> Cmd
 withEnvs pairs = withEnvsOs [(osFromText k, osFromText v) | (k, v) <- pairs]
 
--- | Set multiple platform-native 'OsString' environment variables.
+-- | Set multiple 'OsString' environment variables.
 withEnvsOs :: [(OsString, OsString)] -> Cmd -> Cmd
 withEnvsOs pairs c = c{cmdEnv = cmdEnv c <> [(k, Just v) | (k, v) <- pairs]}
 
--- | Remove an environment variable from this command's inherited environment.
+-- | Unset an environment variable in the child's environment.
 unsetEnv :: Text -> Cmd -> Cmd
 unsetEnv = unsetEnvOs . osFromText
 
--- | Remove a platform-native 'OsString' environment variable.
+-- | Unset an 'OsString' environment variable in the child's environment.
 unsetEnvOs :: OsString -> Cmd -> Cmd
 unsetEnvOs k c = c{cmdEnv = cmdEnv c <> [(k, Nothing)]}
 
--- | Supply raw bytes on standard input without staging them on disk.
+-- | Pass raw bytes on standard input.
 withStdin :: ByteString -> Cmd -> Cmd
 withStdin bytes c = c{cmdStdin = Just bytes}
 
--- | Supply UTF-8 encoded 'Text' on standard input without staging it on disk.
+-- | Pass UTF-8 encoded 'Text' on standard input.
 withStdinText :: Text -> Cmd -> Cmd
 withStdinText txt = withStdin (Text.encodeUtf8 txt)
 
--- | Bound execution time in seconds.
+-- | Set a timeout in seconds.
 withTimeout :: Int -> Cmd -> Cmd
 withTimeout secs c = c{cmdTimeoutSeconds = Just secs}
 
--- | Cap captured stdout\/stderr bytes per stream.
+-- | Cap captured stdout and stderr bytes per stream (default 16 MiB).
 withMaxBytes :: Int64 -> Cmd -> Cmd
 withMaxBytes bytes c = c{cmdMaxOutputBytes = Just bytes}
 
--- | Mark arguments as sensitive so 'renderCmd', tracing middlewares, and errors redact them.
+-- | Redact all arguments in 'renderCmd', traces, and error messages.
 secret :: Cmd -> Cmd
 secret c = c{cmdSecret = True}
 
--- | Treat any exit code as a normal 'CmdOutput' instead of failing with 'CmdFailed'.
+-- | Return non-zero exit codes as 'Right' t'CmdOutput' instead of failing with 'CmdFailed'.
 ignoreStatus :: Cmd -> Cmd
 ignoreStatus c = c{cmdIgnoreStatus = True}
 
--- | Capture stdout and stderr into 'CmdOutput' and pipe stdin (the default).
+-- | Reset standard I\/O wiring to 'defaultStdioConfig' (pipe stdin, capture stdout and stderr).
 captureStdio :: Cmd -> Cmd
 captureStdio c = c{cmdStdio = defaultStdioConfig}
 
--- | Inherit parent stdin (with terminal Ctrl-C delegation unless 'withStdin' supplies bytes).
--- Composes orthogonally with 'inheritStderr' \/ 'inheritStdout' (e.g. filter CLIs or interactive pickers).
+-- | Inherit parent stdin (unless 'withStdin' is set). Composes with 'inheritStdout' and 'inheritStderr'.
 inheritStdin :: Cmd -> Cmd
 inheritStdin c = c{cmdStdio = (cmdStdio c){stdioInheritStdin = True}}
 
--- | Stream stdout live to the terminal instead of capturing it into 'outStdout'.
+-- | Inherit parent stdout instead of capturing it into 'outStdout'.
 inheritStdout :: Cmd -> Cmd
 inheritStdout c = c{cmdStdio = (cmdStdio c){stdioInheritStdout = True}}
 
--- | Stream stderr live to the terminal while keeping stdout captured (unless 'inheritStdout' is also set).
+-- | Inherit parent stderr instead of capturing it into 'outStderr'.
 inheritStderr :: Cmd -> Cmd
 inheritStderr c = c{cmdStdio = (cmdStdio c){stdioInheritStderr = True}}
 
--- | Stream both stdout and stderr live to the terminal (preserving ANSI colors and progress bars).
+-- | Inherit both stdout and stderr (preserving terminal colors and progress bars).
 inheritOutput :: Cmd -> Cmd
 inheritOutput c = c{cmdStdio = (cmdStdio c){stdioInheritStdout = True, stdioInheritStderr = True}}
 
--- | Run interactively with inherited stdin (unless 'withStdin' is set), stdout, stderr,
--- and terminal Ctrl-C delegation (for TTY tools like @vim@, @ssh@, @fzf@, @git add -p@).
+-- | Inherit stdin (unless 'withStdin' is set), stdout, and stderr for interactive TTY commands.
 inheritStdio :: Cmd -> Cmd
 inheritStdio c = c{cmdStdio = StdioConfig True True True}
 
--- | Prepend fixed flags before existing arguments (e.g. @git -c commit.gpgSign=false@).
+-- | Prepend arguments before 'cmdArgs'.
 prependArgs :: [Text] -> Cmd -> Cmd
 prependArgs prefix = prependArgsOs (map osFromText prefix)
 
--- | Prepend platform-native 'OsString' arguments before existing arguments.
+-- | Prepend 'OsString' arguments before 'cmdArgs'.
 prependArgsOs :: [OsString] -> Cmd -> Cmd
 prependArgsOs prefix c = c{cmdArgs = prefix <> cmdArgs c}
 
--- | Append additional arguments after existing arguments.
+-- | Append arguments after 'cmdArgs'.
 appendArgs :: [Text] -> Cmd -> Cmd
 appendArgs suffix = appendArgsOs (map osFromText suffix)
 
--- | Append platform-native 'OsString' arguments after existing arguments.
+-- | Append 'OsString' arguments after 'cmdArgs'.
 appendArgsOs :: [OsString] -> Cmd -> Cmd
 appendArgsOs suffix c = c{cmdArgs = cmdArgs c <> suffix}
 
--- | Render a command for logs, error messages, or @set -x@ tracing.
--- Respects 'cmdSecret': when 'True', all arguments are replaced with @\<redacted\>@.
+-- | Format a t'Cmd' for logs, tracing, or error messages.
+-- When 'cmdSecret' is 'True', arguments are replaced with @\<redacted\>@.
 renderCmd :: Cmd -> Text
 renderCmd c
   | cmdSecret c =
@@ -354,7 +348,7 @@ renderCmd c
         else shellQuoteArg (cmdProgramLossy c) <> " <redacted>"
   | otherwise = Text.unwords (map shellQuoteArg (cmdProgramLossy c : cmdArgsLossy c))
 
--- | POSIX-safe single argument quoting for human display.
+-- | Quote a single argument for POSIX-style display.
 shellQuoteArg :: Text -> Text
 shellQuoteArg t
   | Text.null t = "''"
@@ -364,9 +358,8 @@ shellQuoteArg t
   isSafeBareChar ch =
     isAlphaNum ch || ch `elem` ("-_./:@=+," :: String)
 
--- | Single-value conversion for in-word interpolation (e.g. @+refs\/heads\/{branch}:{target}@).
--- Lists and 'Maybe' intentionally do not implement 'ToArg' so they cannot splice ambiguously
--- into the middle of an argument.
+-- | Conversion to a single argument for @{var}@ interpolation in @[cmd|...|]@.
+-- Lists and 'Maybe' intentionally do not implement 'ToArg'; use 'ToArgs' with @{var...}@ instead.
 class ToArg a where
   toArg :: a -> OsString
 
@@ -388,10 +381,8 @@ instance ToArg Integer where
 instance ToArg Word where
   toArg = osFromText . Text.pack . show
 
--- | Spread argument-slot conversion for unquoted @{var...}@ tokens in @[cmd|...|]@.
--- Intentionally implemented only for container types (@[a]@, @Maybe a@, @NonEmpty a@) with
--- zero overlapping instances: single values must use @{var}@ (via 'ToArg'), preventing
--- accidental silent dropping of positional arguments or splitting a 'String' into characters.
+-- | Conversion to zero or more arguments for unquoted @{var...}@ tokens in @[cmd|...|]@.
+-- Implemented for @[a]@, @Maybe a@, and @NonEmpty a@.
 class ToArgs a where
   toArgs :: a -> [OsString]
 
@@ -404,7 +395,7 @@ instance (ToArg a) => ToArgs [a] where
 instance (ToArg a) => ToArgs (NonEmpty a) where
   toArgs = map toArg . NE.toList
 
--- | Raw captured output of a completed subprocess.
+-- | Captured exit code, stdout, and stderr of a completed subprocess.
 data CmdOutput = CmdOutput
   { outExitCode :: Int
   , outStdout :: ByteString
@@ -412,20 +403,19 @@ data CmdOutput = CmdOutput
   }
   deriving stock (Eq, Show)
 
--- | Structured command execution failure, distinguishing infrastructure faults from
--- normal non-zero exit codes.
+-- | Failure returned when executing or decoding a command.
 data CmdError
-  = -- | Process failed to start or the underlying runner failed before exit.
+  = -- | Subprocess failed to start (rendered command, reason).
     CmdSpawnError Text Text
-  | -- | Subprocess exceeded its configured timeout (seconds).
+  | -- | Subprocess exceeded its timeout (rendered command, timeout seconds).
     CmdTimeout Text Int
-  | -- | Subprocess exited with a non-zero status code: (renderedCmd, exitCode, stdout, stderr).
+  | -- | Subprocess exited non-zero (rendered command, exit code, stdout, stderr).
     CmdFailed Text Int Text Text
-  | -- | Subprocess exited 0, but stdout failed strict decoding (UTF-8 or JSON).
+  | -- | Subprocess exited 0, but stdout failed UTF-8 or JSON decoding (rendered command, reason).
     CmdDecodeError Text Text
   deriving stock (Eq, Show)
 
--- | Concise human-readable diagnostic summary of a 'CmdError'.
+-- | Format a 'CmdError' into a single-line message.
 formatCmdError :: CmdError -> Text
 formatCmdError (CmdSpawnError rendered reason) =
   rendered <> " failed to run: " <> reason
@@ -438,31 +428,29 @@ formatCmdError (CmdFailed rendered code outTxt errTxt) =
 formatCmdError (CmdDecodeError rendered reason) =
   rendered <> " output decode error: " <> reason
 
--- | Explicit wrapper for decoding stdout into any 'FromJSON' domain type without
--- overlapping 'Text', '[Text]', or 'Bool' instances of 'FromResult'.
+-- | Wrapper for decoding stdout into any 'FromJSON' type.
 newtype Json a = Json {unJson :: a}
   deriving stock (Eq, Show, Functor)
 
--- | Explicit wrapper for lenient UTF-8 decoding when a tool may emit non-UTF-8 bytes.
+-- | Wrapper for lenient UTF-8 decoding (replaces invalid sequences with @U+FFFD@).
 newtype LossyText = LossyText {unLossyText :: Text}
   deriving stock (Eq, Show)
 
--- | Explicit wrapper for NUL-delimited (@\\0@) stdout lists such as @git ls-files -z@ or @find -print0@.
--- Preserves filenames containing embedded newlines and non-UTF-8 POSIX bytes losslessly.
+-- | Wrapper for NUL-delimited (@\\0@) stdout lists such as @git ls-files -z@ or @find -print0@.
 newtype NullSeparated a = NullSeparated {unNullSeparated :: a}
   deriving stock (Eq, Show, Functor)
 
--- | Return-type-polymorphic DWIM decoder for command outcomes.
+-- | Return-type-polymorphic decoder for command outcomes.
 --
--- * @()@: assert exit 0, discard stdout.
--- * 'Text': strict UTF-8 decode + strip a single trailing @\\r\\n@ or @\\n@.
--- * @[Text]@: strict UTF-8 decode + split into lines.
--- * 'OsString' \/ 'OsPath': strip a single trailing @\\r\\n@ or @\\n@ without UTF-8 loss on POSIX.
--- * @[OsString]@ \/ @[OsPath]@: split raw stdout into lines without UTF-8 loss on POSIX.
--- * @NullSeparated [OsPath]@: split raw stdout on @\\0@ bytes without UTF-8 loss on POSIX.
+-- * @()@: require exit 0, discard stdout.
+-- * 'Text': strict UTF-8, stripping at most one trailing @\\r\\n@ or @\\n@.
+-- * @[Text]@: strict UTF-8, split into lines (stripping trailing @\\r@ per line).
+-- * 'OsString' \/ 'OsPath': strip at most one trailing @\\r\\n@ or @\\n@ without UTF-8 loss on POSIX.
+-- * @[OsString]@ \/ @[OsPath]@: split stdout into lines without UTF-8 loss on POSIX.
+-- * @NullSeparated [OsPath]@: split stdout on @\\0@ bytes without UTF-8 loss on POSIX.
 -- * 'ByteString': raw stdout bytes.
--- * 'Bool': @True@ on exit 0, @False@ on 'CmdFailed'; preserves 'CmdSpawnError' and 'CmdTimeout'.
--- * @Maybe a@: @Just x@ on exit 0, @Nothing@ on 'CmdFailed'; preserves spawn\/timeout\/decode errors.
+-- * 'Bool': @True@ on exit 0, @False@ on 'CmdFailed'; propagates 'CmdSpawnError' and 'CmdTimeout'.
+-- * @Maybe a@: @Just x@ on exit 0, @Nothing@ on 'CmdFailed'; propagates spawn\/timeout\/decode errors.
 -- * 'Value' \/ @Json a@: strict JSON decode of stdout.
 class FromResult a where
   fromResult :: Cmd -> Either CmdError CmdOutput -> Either CmdError a
@@ -528,7 +516,7 @@ instance (FromJSON a) => FromResult (Json a) where
       Left err -> Left (CmdDecodeError (renderCmd c) ("invalid JSON: " <> Text.pack err))
       Right val -> Right (Json val)
 
--- | Strip at most one trailing @\\r\\n@ or @\\n@ (invertible command-substitution normalization).
+-- | Strip at most one trailing @\\r\\n@ or @\\n@.
 stripSingleTrailingNewline :: Text -> Text
 stripSingleTrailingNewline t =
   case Text.stripSuffix "\r\n" t of
@@ -585,16 +573,14 @@ data LexError
   | SpreadInCompoundToken String
   deriving stock (Eq, Show)
 
--- | Tokenize a @[cmd|...|]@ template string into argv slots without ever invoking a shell.
+-- | Tokenize a @[cmd|...|]@ template string into argv slots.
 --
--- Rules:
---
--- * Outside quotes, whitespace separates tokens.
--- * @'...'@ preserves whitespace and backslashes literally while still allowing @{var}@, @{{@, @}}@.
--- * @"..."@ preserves whitespace, supports @\\"@ and @\\\\@ escapes, and allows @{var}@, @{{@, @}}@.
--- * @{{@ and @}}@ produce literal @{@ and @}@ characters everywhere.
--- * An unquoted standalone @{var...}@ becomes 'SpreadVar' (using 'ToArgs' for 0..N args).
--- * Every other token (including standalone @{var}@, @""@, or @'{var}'@) becomes 'CompoundToken' (strictly 1 arg via 'ToArg').
+-- * Whitespace outside quotes separates tokens.
+-- * @\'...\'@ preserves whitespace and backslashes literally while allowing @{var}@, @{{@, @}}@.
+-- * @\"...\"@ preserves whitespace, supports @\\\"@ and @\\\\@, and allows @{var}@, @{{@, @}}@.
+-- * @{{@ and @}}@ produce literal @{@ and @}@ characters.
+-- * An unquoted standalone @{var...}@ produces 'SpreadVar' (0..N arguments via 'ToArgs').
+-- * Every other token produces 'CompoundToken' (1 argument via 'ToArg').
 lexTemplate :: String -> Either LexError [TemplateToken]
 lexTemplate input = do
   tokens <- go (dropWhile isSpace input)

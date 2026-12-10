@@ -1,61 +1,55 @@
 {-# OPTIONS_GHC -Wno-unused-imports #-}
 
--- | A progressive, practical guide to scripting and subprocess orchestration
--- with @hshell@.
+-- | Tutorial for @hshell@, a subprocess and scripting library for Haskell.
 --
--- If you have ever written a Bash script that quietly grew past fifty lines—
--- accumulating fragile quoting, @cd@ side effects, ad-hoc @jq@ pipelines, and
--- mysteries whenever an exit code went unchecked—@hshell@ gives you the
--- ergonomics of shell glue with the safety, types, and composability of Haskell.
---
--- This tutorial starts with a five-line script and works up to composable
--- middlewares, virtual working directories, exception-safe resource scoping,
--- and zero-IO unit tests.
+-- This module walks through the library from basic command construction in GHCi
+-- to scoped working directories, error handling, middlewares, and pure unit
+-- tests.
 module Shell.Tutorial (
-  -- * Why hshell?
-  -- $why
+  -- * Overview
+  -- $overview
 
-  -- * Your first script
-  -- $first-script
+  -- * Running your first command
+  -- $first-command
 
-  -- * Building commands with @[cmd|...|]@
-  -- $cmd-qq
+  -- * Commands are values: @[cmd|...|]@
+  -- $commands
 
-  -- * Decoding output by return type ('FromResult')
+  -- * Reading output with 'FromResult'
   -- $from-result
 
-  -- * Pure command modifiers and stdin piping
+  -- * Modifiers, stdin, and terminal I\/O
   -- $modifiers
 
-  -- * Lexical scoping and virtual-@cwd@ filesystem ('Shell.FS')
+  -- * Lexical scoping and "Shell.FS"
   -- $scoping-and-fs
 
-  -- * Structured control flow and resource scoping
+  -- * Control flow and resource cleanup
   -- $control-flow
 
-  -- * Scaling from scripts to production services
-  -- $scaling-up
+  -- * Using @hshell@ in larger applications
+  -- $applications
 
-  -- * Recommended best practices
+  -- * Best practices
   -- $best-practices
 
   -- * Worked examples
   -- $examples
 
-  -- ** Example 1: Repository health check & JSON inspector
-  -- $example-repo-health
+  -- ** Word frequency: Knuth vs. McIlroy (1986)
+  -- $example-word-freq
 
-  -- ** Example 2: Ephemeral git worktree runner with 'FS.withTempDir' & 'bracket'
+  -- ** Counting lines by file extension in a git repo
+  -- $example-line-count
+
+  -- ** Testing a git commit in a temporary worktree
   -- $example-worktree
 
-  -- ** Example 3: Secret-safe container build with a custom timing middleware
-  -- $example-middleware
-
-  -- ** Example 4: Zero-IO unit testing of a release workflow
+  -- ** Unit testing a tagging workflow without IO
   -- $example-testing
 ) where
 
--- Imported solely so Haddock resolves cross-module identifier links.
+-- Imported so Haddock links identifiers referenced in the prose.
 import Control.Monad.Except (ExceptT, MonadError)
 import Control.Monad.IO.Class (MonadIO)
 import Control.Monad.Reader (ReaderT)
@@ -65,7 +59,7 @@ import Data.List.NonEmpty (NonEmpty)
 import Data.Text (Text)
 import Shell
 import Shell.Cmd qualified as Cmd
-import Shell.FS qualified as FS
+import Shell.FS qualified
 import Shell.Process (
   Sh,
   execIO,
@@ -78,61 +72,63 @@ import Shell.Process (
   tryExecIO,
  )
 
--- $why
+-- $overview
 --
--- @hshell@ is a Haskell subprocess and scripting glue library inspired by
--- Rust's @xshell@ and Haskell's @turtle@. Before diving into the details,
--- here is a taste of what a real script looks like:
+-- @hshell@ runs external programs directly via @execve@ (never @\/bin\/sh -c@).
+-- A command is a plain immutable t'Cmd' value built with the @[cmd|...|]@
+-- QuasiQuoter, modified with pure functions, and executed through a 'Runner'.
+--
+-- A small build script looks like this:
 --
 -- > {-# LANGUAGE OverloadedStrings, QuasiQuotes #-}
 -- >
--- > import Control.Monad (when)
 -- > import Data.Text (Text)
 -- > import Shell
--- > import Shell.FS qualified as FS
+-- > import Shell.FS qualified
 -- > import Shell.Process (shTrace)
 -- >
--- > release :: FilePath -> Text -> IO (Either CmdError Text)
--- > release repo tag = shTrace $ withCwd repo $ withDefaultTimeout 60 $ do
--- >   run_ [cmd|git fetch --tags origin|]
+-- > buildWithRev :: FilePath -> IO (Either CmdError Text)
+-- > buildWithRev repo = shTrace $ withCwd repo $ withDefaultTimeout 300 $ do
+-- >   runLive [cmd|cabal build all|]
 -- >   sha <- run @Text [cmd|git rev-parse --short HEAD|]
--- >   hasLock <- FS.fileExists "yarn.lock"
--- >   when hasLock $ run_ [cmd|yarn install --frozen-lockfile|]
--- >   run_ [cmd|git tag -f {tag} {sha}|]
+-- >   FS.fsWith (CmdSpawnError "fs" . FS.formatFsError) $
+-- >     FS.writeText "dist/BUILD_REV" (sha <> "\n")
 -- >   pure sha
 --
--- A few things are happening here silently, by design:
+-- The library separates four concerns:
 --
--- 1. __No shell injection, by construction.__ @[cmd|...|]@ tokenizes at
---    compile time and invokes executables directly via @execve@—never
---    @\/bin\/sh -c@. Even if @tag@ contains spaces, semicolons, quotes, or
---    @$(rm -rf \/)@, it arrives as a single verbatim @argv@ element.
--- 2. __Commands are pure data.__ @[cmd|...|]@ has type 't:Cmd', not @IO ()@.
---    You can inspect it, attach modifiers with '(&)', log it, redact it, or
---    assert against it in unit tests without spawning a process.
--- 3. __DWIM ("Do What I Mean") inputs and outputs.__ Interpolated inputs adapt
---    via 'ToArg' \/ 'ToArgs'; outputs decode via return-type polymorphism
---    ('FromResult'). Non-zero exit codes fail loudly by default unless you
---    explicitly ask for 'Bool', @Maybe a@, or 'ignoreStatus'.
--- 4. __No global @chdir@, no Monad hijacking.__ 'withCwd' maintains a
---    thread-safe virtual working directory instead of mutating process state,
---    and the core 'MonadShell' interface plugs into 'sh', @mtl@, @RIO@,
---    @effectful@, or a pure @State@ fake with equal ease.
--- 5. __Clean boundary between description and execution.__ Local OS execution
---    lives in a separate module, "Shell.Process", so application code that
---    imports only "Shell" cannot accidentally bypass tracing, auditing, or
---    test fakes.
+-- * "Shell.Cmd" and "Shell.QQ" define pure t'Cmd' values, compile-time
+--   template parsing, argument conversion ('ToArg', 'ToArgs'), and output
+--   decoding ('FromResult'). Neither depends on @IO@.
+-- * "Shell" defines the 'MonadShell' interface, t'ShellT', 'Runner',
+--   'Middleware', and lexical scoping combinators ('withCwd', 'withDefaultEnv',
+--   'withDefaultTimeout', 'withSecretScope').
+-- * "Shell.FS" provides filesystem operations that follow 'withCwd' instead of
+--   the process-global working directory.
+-- * "Shell.Process" provides local OS execution ('localProcessRunner', 'sh',
+--   'shTrace', and the 'execIO' family). Keeping it in a separate module lets
+--   application code import only "Shell" so tests and middlewares can intercept
+--   every command.
 
--- $first-script
+-- $first-command
 --
--- Let's start small. Every @hshell@ script typically enables two language
--- extensions (GHC2021 already enables @TypeApplications@ and
--- @ImportQualifiedPost@):
+-- Enable @OverloadedStrings@ and @QuasiQuotes@ (GHC2021 already enables
+-- @TypeApplications@ and @ImportQualifiedPost@). You can try commands directly
+-- in @cabal repl@:
 --
--- > {-# LANGUAGE OverloadedStrings #-}
--- > {-# LANGUAGE QuasiQuotes #-}
+-- > ghci> :set -XOverloadedStrings -XQuasiQuotes
+-- > ghci> import Data.Text (Text)
+-- > ghci> import Shell
+-- > ghci> import Shell.Process
+-- > ghci> sh $ run @Text [cmd|echo hello|]
+-- > Right "hello"
+-- > ghci> sh $ run @Text [cmd|uname -s|]
+-- > Right "Darwin"
+-- > ghci> sh $ run @Bool [cmd|test -f hshell.cabal|]
+-- > Right True
 --
--- Here is a complete "Hello, world!" executable:
+-- A standalone executable wraps the same code in @main@ and formats any
+-- 'CmdError' with 'formatCmdError':
 --
 -- > {-# LANGUAGE OverloadedStrings, QuasiQuotes #-}
 -- >
@@ -148,471 +144,336 @@ import Shell.Process (
 -- > main :: IO ()
 -- > main = do
 -- >   result <- sh $ do
--- >     who <- run @Text [cmd|whoami|]
--- >     run_ [cmd|echo Hello, {who}!|]
--- >     pure who
+-- >     user <- run @Text [cmd|whoami|]
+-- >     host <- run @Text [cmd|hostname|]
+-- >     pure (user <> "@" <> host)
 -- >   case result of
 -- >     Left err -> do
 -- >       TIO.hPutStrLn stderr (formatCmdError err)
 -- >       exitFailure
--- >     Right who ->
--- >       TIO.putStrLn ("Finished greeting " <> who)
+-- >     Right label ->
+-- >       TIO.putStrLn label
 --
--- Notice the four building blocks:
---
--- * 'sh' runs a multi-step 'Sh' script (@type Sh = ExceptT CmdError (ShellT IO)@)
---   locally via 'localProcessRunner' and short-circuits on the first 'CmdError',
---   returning @IO (Either CmdError a)@.
--- * 'run' executes a 't:Cmd' and decodes its stdout based on the requested type
---   (@run \@Text@, @run \@[Text]@, @run \@Bool@, ...). The result type @a@ is
---   the first type parameter so @TypeApplications@ stays concise.
--- * 'run_' executes a 't:Cmd' purely for its side effect, asserting exit code 0
---   and discarding stdout.
--- * 'formatCmdError' formats any 'CmdError' (spawn failure, timeout, non-zero
---   exit with stderr excerpt, or decode failure) into a readable single-line
---   diagnostic.
---
--- === Turning on @set -x@ tracing
---
--- Swap 'sh' for 'shTrace' and every command is printed to @stderr@ right before
--- execution (automatically redacting anything marked with 'secret'):
---
--- > result <- shTrace $ do
--- >   who <- run @Text [cmd|whoami|]
--- >   run_ [cmd|echo Hello, {who}!|]
--- >   pure who
---
--- > $ whoami
--- > $ echo Hello, alice!
---
--- === Exploring in GHCi
---
--- You can experiment interactively in @cabal repl@:
---
--- > ghci> :set -XOverloadedStrings -XQuasiQuotes
--- > ghci> import Data.Text (Text)
--- > ghci> import Shell
--- > ghci> import Shell.Process
--- > ghci> sh $ run @Text [cmd|uname -s|]
--- > Right "Darwin"
--- > ghci> sh $ run @Bool [cmd|git rev-parse --is-inside-work-tree|]
--- > Right True
+-- 'sh' has type @Sh a -> IO (Either CmdError a)@, where
+-- @type Sh = ExceptT CmdError (ShellT IO)@. It runs commands with
+-- 'localProcessRunner' and stops at the first 'CmdError'. Replace 'sh' with
+-- 'shTrace' to print each command (@$ ...@) to @stderr@ before running it.
 
--- $cmd-qq
+-- $commands
 --
--- The @[cmd|...|]@ QuasiQuoter is the heart of @hshell@'s ergonomics. Because
--- it parses the template at __compile time__, typos like an unclosed quote,
--- stray brace, or bad variable name are caught by GHC before your script ever
--- runs.
+-- Just like Julia's backtick syntax, @[cmd|...|]@ constructs a t'Cmd' value
+-- without running anything. You can inspect it in GHCi:
 --
--- === Single-argument interpolation: @{var}@ ('ToArg')
+-- > ghci> let c = [cmd|echo hello world|]
+-- > ghci> cmdProgramLossy c
+-- > "echo"
+-- > ghci> cmdArgsLossy c
+-- > ["hello","world"]
 --
--- Any variable in scope whose type implements 'ToArg' ('Text', 'String' \/
--- 'FilePath', 'OsString' \/ 'OsPath', 'Int', 'Integer', 'Word') can be spliced
--- into a command using @{var}@:
+-- The template is tokenized at compile time. Syntax errors (unclosed quotes,
+-- stray braces, invalid variable names) fail compilation rather than failing
+-- at runtime.
 --
--- > let branch = "feature/my branch; rm -rf /" :: Text
--- >     depth  = 1 :: Int
--- >     c = [cmd|git clone --depth {depth} --branch {branch} -- {url} {dest}|]
+-- === Single-argument interpolation: @{var}@
 --
--- A standalone @{var}@ __always__ produces strictly one @argv@ slot, even if
--- the string is empty or contains whitespace or shell metacharacters.
+-- Any variable whose type implements 'ToArg' ('Text', 'String' \/ 'FilePath',
+-- 'OsString' \/ 'OsPath', 'Int', 'Integer', 'Word') can be interpolated with
+-- @{var}@. Unlike a shell, interpolation never re-splits on whitespace or
+-- interprets metacharacters:
 --
--- You can also splice inside a word—for example, git refspecs or @--flag=val@:
+-- > ghci> let name = "foo bar; rm -rf /" :: Text
+-- > ghci> cmdArgsLossy [cmd|echo {name}|]
+-- > ["foo bar; rm -rf /"]
 --
--- > let branch = "main" :: Text
--- >     target = "refs/remotes/origin/main" :: Text
--- >     c = [cmd|git fetch --no-tags -- {url} +refs/heads/{branch}:{target}|]
+-- Interpolation also works inside a word:
 --
--- Because 'ToArg' is intentionally /not/ implemented for lists or 'Maybe', you
--- can never accidentally splice a list into the middle of a single argument.
+-- > ghci> let branch = "main" :: Text
+-- > ghci> cmdArgsLossy [cmd|git fetch origin +refs/heads/{branch}:refs/remotes/origin/{branch}|]
+-- > ["fetch","origin","+refs/heads/main:refs/remotes/origin/main"]
 --
--- === Explicit argument spreading: @{var...}@ ('ToArgs')
+-- === Argument spreading: @{var...}@
 --
--- When you want 0, 1, or many arguments—such as a list of files or an optional
--- flag—use the explicit spread syntax @{var...}@ as a standalone unquoted
--- token. 'ToArgs' is implemented for @[a]@, @Maybe a@, and @NonEmpty a@ (for
--- any @ToArg a@), with __zero overlapping instances__:
+-- Lists, @Maybe@, and @NonEmpty@ do not implement 'ToArg'. To splice 0..N
+-- arguments, write @{var...}@ as a standalone unquoted token ('ToArgs'):
 --
--- > let files :: [OsPath]
--- >     files = [osFromText "README.md", osFromText "src/Shell.hs"]
--- >     dryRun :: Maybe Text
--- >     dryRun = Just "--dry-run"
--- >     c = [cmd|git add {dryRun...} -- {files...}|]
+-- > ghci> let flags = ["-n", "-E"] :: [Text]
+-- > ghci> let color = Just "--color=never" :: Maybe Text
+-- > ghci> cmdArgsLossy [cmd|grep {color...} {flags...} -- pattern file.txt|]
+-- > ["--color=never","-n","-E","--","pattern","file.txt"]
+-- > ghci> let noColor = Nothing :: Maybe Text
+-- > ghci> cmdArgsLossy [cmd|grep {noColor...} -- pattern file.txt|]
+-- > ["--","pattern","file.txt"]
 --
--- Why require the @...@ suffix instead of overloading @{var}@ for both scalars
--- and lists?
+-- Separating 'ToArg' from 'ToArgs' avoids two Haskell pitfalls: 'String'
+-- (@[Char]@) cannot accidentally split into single-character arguments, and a
+-- @Maybe@ in a positional slot cannot silently disappear unless you write
+-- @{var...}@. Using @{var...}@ inside quotes or inside another word (such as
+-- @--flag={xs...}@) is a compile-time error.
 --
--- 1. In Haskell, 'String' is @[Char]@. Without the distinction between
---    'ToArg' and 'ToArgs', passing a 'FilePath' could ambiguously look like a
---    list of single-character arguments.
--- 2. A @Maybe Text@ in a positional slot cannot silently vanish and shift
---    subsequent positional arguments unless you explicitly opt in with
---    @{opt...}@.
--- 3. Spreading inside quotes or inside another word (like @--flag={xs...}@) is
---    rejected at compile time with 'SpreadInCompoundToken'.
+-- === Quotes, multi-line templates, braces, and dynamic binaries
 --
--- === Quoting, multi-line templates, and literal braces
---
--- * Whitespace outside quotes splits tokens; newlines act just like spaces, so
---   long commands format cleanly across multiple lines.
+-- * Whitespace (including newlines) outside quotes splits arguments.
 -- * Single quotes (@\'...\'@) preserve spaces, newlines, and backslashes
---   literally, while still allowing @{var}@ interpolation.
+--   literally, while still allowing @{var}@.
 -- * Double quotes (@\"...\"@) preserve spaces and newlines, support @\\\"@ and
---   @\\\\@ escapes, and allow @{var}@ interpolation.
--- * Escape literal braces anywhere with @{{@ and @}}@ (handy for @git@ rev
---   syntax like @{sha}^{{commit}}@ or @jq@ \/ @awk@ expressions).
--- * Even the program name itself can be interpolated via 'ToArg':
+--   @\\\\@, and allow @{var}@.
+-- * Write @{{@ and @}}@ for literal braces (for example @{sha}^{{commit}}@ or
+--   @jq@ filters).
+-- * The program name itself accepts @{var}@ via 'ToArg'.
 --
--- > let bin  = "/usr/bin/env" :: FilePath
--- >     sha  = "HEAD" :: Text
--- >     msg  = "release v1.0" :: Text
--- >     c =
--- >       [cmd|
--- >         git tag -a v1.0 {sha}^{{commit}}
--- >           -m "Automated: {msg}"
--- >       |]
--- >     c2 = [cmd|{bin} --version|]
+-- > let jqFilter = ".items[] | {name: .name}" :: Text
+-- >     c1 = [cmd|jq '{{a: .foo}}'|]
+-- >     c2 = [cmd|jq {jqFilter}|]
+-- >     bin = "/usr/bin/env" :: FilePath
+-- >     c3 = [cmd|{bin} --version|]
 --
--- === Dynamic construction without Template Haskell
---
--- If you are building argument lists programmatically (or prefer not to enable
--- @QuasiQuotes@), use 'mkCmd' (for 'Text') or 'mkCmdOs' (for lossless
--- 'OsString'):
---
--- > let c = mkCmd "git" ["status", "--short"]
+-- If you build argument lists dynamically without Template Haskell, use
+-- 'mkCmd' (for 'Text') or 'mkCmdOs' (for lossless 'OsString').
 
 -- $from-result
 --
--- Instead of exposing separate functions like @readStdout@, @readLines@,
--- @readJson@, and @checkStatus@, @hshell@ decodes command outcomes through a
--- single return-type-polymorphic class, 'FromResult'. The type you ask for
--- tells @hshell@ both how to parse stdout /and/ how to interpret non-zero exit
--- codes:
+-- 'run' is polymorphic in its return type via 'FromResult'. The first type
+-- parameter is the result type, so @TypeApplications@ selects how stdout and
+-- exit codes are handled:
 --
--- > -- Assert exit 0, discard stdout:
--- > run_ [cmd|cabal build all|]
+-- > -- Assert exit 0, ignore stdout:
+-- > run_ [cmd|git fetch origin|]
 -- >
--- > -- Strict UTF-8 stdout, stripping at most one trailing LF or CRLF:
+-- > -- Strict UTF-8 stdout with at most one trailing LF or CRLF removed:
 -- > sha <- run @Text [cmd|git rev-parse --short HEAD|]
 -- >
--- > -- Strict UTF-8 stdout split into lines (stripping trailing CR per line):
+-- > -- Strict UTF-8 stdout split into lines (trailing CR stripped per line):
 -- > branches <- run @[Text] [cmd|git branch --format=%(refname:short)|]
 -- >
--- > -- Raw stdout bytes (zero decoding, zero newline stripping):
--- > png <- run @ByteString [cmd|dot -Tpng graph.dot|]
+-- > -- Raw stdout bytes (no decoding, no newline stripping):
+-- > raw <- run @ByteString [cmd|cat image.png|]
 -- >
--- > -- Lenient UTF-8 (replaces invalid bytes with U+FFFD instead of failing):
--- > LossyText logTxt <- run @LossyText [cmd|dmesg|]
+-- > -- Lenient UTF-8 (replaces invalid sequences with U+FFFD):
+-- > LossyText txt <- run @LossyText [cmd|cat legacy.log|]
 -- >
 -- > -- Lossless platform-native paths (preserves non-UTF-8 POSIX bytes):
--- > root <- run @OsPath [cmd|git rev-parse --show-toplevel|]
+-- > top <- run @OsPath [cmd|git rev-parse --show-toplevel|]
 -- > NullSeparated files <- run @(NullSeparated [OsPath]) [cmd|git ls-files -z|]
 -- >
--- > -- Structured JSON into an Aeson Value or any FromJSON type:
--- > val <- run @Value [cmd|gh pr view 42 --json state,title,number|]
--- > Json pkg <- run @(Json PackageMeta) [cmd|cargo metadata --no-deps --format-version 1|]
+-- > -- JSON decoded into Aeson Value or any FromJSON type:
+-- > val <- run @Value [cmd|jq -n '{{ok: true, count: 3}}'|]
+-- > Json cfg <- run @(Json MyConfig) [cmd|my-tool dump-config --json|]
 -- >
--- > -- Exit-code predicate & optional result:
+-- > -- Exit-code checks:
 -- > isClean <- run @Bool [cmd|git diff --quiet|]
 -- > mTag    <- run @(Maybe Text) [cmd|git describe --tags --exact-match|]
 --
--- === Why @Bool@ and @Maybe a@ are safer than @ignoreStatus@
+-- === How @Bool@ and @Maybe a@ handle errors
 --
--- Look closely at how @FromResult Bool@ and @FromResult (Maybe a)@ behave:
+-- @FromResult Bool@ maps exit 0 to @True@ and 'CmdFailed' (non-zero exit) to
+-- @False@. @FromResult (Maybe a)@ maps exit 0 to @Just x@ and 'CmdFailed' to
+-- @Nothing@. Neither swallows 'CmdSpawnError' (missing binary), 'CmdTimeout',
+-- or 'CmdDecodeError'. If @git@ is missing from @PATH@,
+-- @run \@Bool [cmd|git diff --quiet|]@ returns @Left (CmdSpawnError ...)@
+-- rather than @Right False@.
 --
--- * Exit 0 -> @Right True@ \/ @Right (Just x)@.
--- * Non-zero exit ('CmdFailed') -> @Right False@ \/ @Right Nothing@.
--- * Missing executable ('CmdSpawnError'), timeout ('CmdTimeout'), or corrupt
---   output ('CmdDecodeError') -> __still fails with @Left err@!__
---
--- That distinction prevents a classic shell-scripting bug: if @git@ is not
--- installed on a CI runner or hangs until timeout, @run \@Bool [cmd|git diff
--- --quiet|]@ will /not/ silently lie and report "dirty working tree"—it
--- surfaces the real infrastructure failure.
---
--- When you genuinely need the exact numeric exit code alongside stdout and
--- stderr (for example, @diff@ returning 0, 1, or 2), combine 'ignoreStatus'
+-- When you need the numeric exit code directly (for example, @diff@ returns 0
+-- for identical, 1 for differences, and 2 for errors), pair 'ignoreStatus'
 -- with @run \@CmdOutput@:
 --
--- > out <- run @CmdOutput ([cmd|diff -u old.txt new.txt|] & ignoreStatus)
+-- > out <- run @CmdOutput ([cmd|diff -u a.txt b.txt|] & ignoreStatus)
 -- > case outExitCode out of
--- >   0 -> pure NoChanges
--- >   1 -> pure (DiffBytes (outStdout out))
--- >   n -> throwError (CmdFailed "diff" n "" "diff encountered an error")
+-- >   0 -> pure Nothing
+-- >   1 -> pure (Just (outStdout out))
+-- >   n -> throwError (CmdFailed "diff" n "" "diff failed")
 --
--- === Lightweight JSON field lookup without throwaway DTOs
+-- === Ad-hoc JSON field access
 --
--- For quick scripts that only need two or three fields from a JSON CLI like
--- @gh@, @docker inspect@, or @aws@, you don't need to define a @FromJSON@
--- record. Use @run \@Value@ together with '(?.)', 'asText', 'asInt', and
--- 'asBool':
+-- When you only need a couple of fields from JSON output, combine @run \@Value@
+-- with '(?.)', 'asText', 'asInt', and 'asBool':
 --
--- > pr <- run @Value [cmd|gh pr view 42 --json state,isDraft,comments|]
--- > let state   = pr ?. "state" >>= asText
--- >     isDraft = pr ?. "isDraft" >>= asBool
---
--- Note that 'Text' strips at most /one/ trailing @\\r\\n@ or @\\n@
--- ('stripSingleTrailingNewline'), matching POSIX command substitution without
--- eating intentional blank lines at the end of output.
+-- > val <- run @Value [cmd|jq -n '{{state: "open", count: 3}}'|]
+-- > let state = val ?. "state" >>= asText   -- Just "open"
+-- >     count = val ?. "count" >>= asInt    -- Just 3
 
 -- $modifiers
 --
--- Because a 't:Cmd' is an ordinary immutable value, you customize it by piping
--- pure modifiers with '(&)' (re-exported from "Data.Function"):
+-- Pure modifiers transform a t'Cmd' with '(&)' without mutating the original
+-- value:
 --
 -- > let base = [cmd|git status --porcelain|]
--- >     fast = base
+-- >     c = base
 -- >       & inDir "/path/to/repo"
--- >       & withEnv "GIT_OPTIONAL_LOCKS" "0"
+-- >       & withEnv "LC_ALL" "C"
 -- >       & unsetEnv "GIT_DIR"
 -- >       & withTimeout 10
 -- >       & withMaxBytes (4 * 1024 * 1024)
 --
--- Modifying @base@ never mutates @base@—you can keep a reusable base command
--- and derive per-call variants safely.
---
--- === Available modifiers at a glance
+-- Available modifiers:
 --
 -- * Working directory: 'inDir', 'inDirOs', 'inDirText'
--- * Environment delta: 'withEnv', 'withEnvOs', 'withEnvs', 'withEnvsOs',
---   'unsetEnv', 'unsetEnvOs' (ordered mutations applied on top of the
---   inherited environment—never wiping @PATH@ by accident)
--- * Stdin: 'withStdin' (raw 'ByteString'), 'withStdinText' (UTF-8 'Text')
--- * Bounds: 'withTimeout' (seconds; kills the entire process group on expiry),
---   'withMaxBytes' (per-stream stdout\/stderr capture cap; defaults to 16 MiB)
--- * Redaction: 'secret' (replaces all arguments with @\<redacted\>@ in
---   'renderCmd', 'traceToStderr', and 'CmdError' diagnostics)
--- * Exit status: 'ignoreStatus'
--- * Standard I\/O wiring ('t:StdioConfig'): 'captureStdio' (default),
---   'inheritStdin', 'inheritStdout', 'inheritStderr', 'inheritOutput',
---   'inheritStdio'
--- * Dynamic argument surgery: 'prependArgs', 'prependArgsOs', 'appendArgs',
+-- * Environment deltas (applied on top of the inherited environment):
+--   'withEnv', 'withEnvOs', 'withEnvs', 'withEnvsOs', 'unsetEnv', 'unsetEnvOs'
+-- * Stdin: 'withStdin' ('ByteString'), 'withStdinText' ('Text')
+-- * Limits: 'withTimeout' (seconds; kills the child process group on expiry),
+--   'withMaxBytes' (per-stream capture limit; default 16 MiB)
+-- * Redaction: 'secret' (replaces arguments with @\<redacted\>@ in 'renderCmd',
+--   'traceToStderr', and 'CmdError')
+-- * Exit code: 'ignoreStatus'
+-- * Stdio wiring via t'StdioConfig': 'captureStdio' (default), 'inheritStdin',
+--   'inheritStdout', 'inheritStderr', 'inheritOutput', 'inheritStdio'
+-- * Extra arguments: 'prependArgs', 'prependArgsOs', 'appendArgs',
 --   'appendArgsOs'
 --
--- === Live streaming output and interactive TTY commands
+-- === Piping stdin
 --
--- By default, every command runs with 'defaultStdioConfig' (all streams piped
--- and captured) so 'FromResult' decoding always has stdout, 'CmdFailed' always
--- carries captured stderr, and servers never hang on an unexpected stdin prompt.
--- When you want live build logs, filter CLIs, or interactive TTY tools
--- (@vim@, @ssh@, @fzf@, @gum@, @git add -p@), opt in explicitly with 'runLive',
--- 'runInteractive', or orthogonal 't:StdioConfig' modifiers:
+-- 'localProcessRunner' writes stdin and reads stdout and stderr concurrently
+-- using @async@, and ignores @EPIPE@ if the child exits early. You can pipe
+-- data between commands in Haskell without invoking a shell pipeline:
 --
--- > -- Stream stdout & stderr live to the terminal (shorthand for run_ . inheritOutput):
+-- > raw <- run @Text [cmd|printf 'b\na\nc\n'|]
+-- > sorted <- run @[Text] ([cmd|sort|] & withStdinText raw)
+-- > -- sorted == ["a", "b", "c"]
+--
+-- === Live output and interactive TTY commands
+--
+-- By default ('defaultStdioConfig'), stdin is a closed pipe (unless 'withStdin'
+-- is given) and stdout and stderr are captured. This keeps 'FromResult'
+-- decoding working, preserves stderr inside 'CmdFailed', and prevents
+-- background services from hanging on unexpected stdin prompts.
+--
+-- For terminal scripts that need live output or interactive TTY access, opt in
+-- explicitly:
+--
+-- > -- Stream stdout and stderr live to the terminal (shorthand for run_ . inheritOutput):
 -- > runLive [cmd|cabal test all|]
 -- >
--- > -- Interactive TTY with inherited stdin/stdout/stderr & Ctrl-C delegation:
+-- > -- Interactive TTY with inherited stdin/stdout/stderr and Ctrl-C delegation
+-- > -- (shorthand for run_ . inheritStdio):
 -- > runInteractive [cmd|git commit|]
 -- >
 -- > -- Filter CLI: inherit parent stdin while capturing decoded stdout:
 -- > items <- run @Value ([cmd|jq .items|] & inheritStdin)
 -- >
--- > -- Interactive picker: inherit stdin + stderr TUI while capturing the chosen stdout line:
--- > picked <- run @Text ([cmd|gum filter|] & inheritStdin & inheritStderr)
+-- > -- Interactive picker: inherit stdin and stderr UI while capturing selected stdout:
+-- > picked <- run @Text ([cmd|fzf|] & inheritStdin & inheritStderr)
 --
 -- Because 'inheritStdin', 'inheritStdout', 'inheritStderr', 'inheritOutput',
--- and 'inheritStdio' are plain @Cmd -> Cmd@ modifiers, they compose
--- orthogonally and work with 'runWith_', 'tryRun', 'execIOWith_', and pure
--- zero-IO unit tests.
---
--- === Piping stdin without deadlocks or temp files
---
--- 'localProcessRunner' writes stdin and drains stdout and stderr
--- __concurrently__ via @async@, and absorbs @EPIPE@ cleanly when a child exits
--- early. That means even megabyte-sized payloads round-trip without deadlocking
--- OS pipe buffers:
---
--- > formatted <- run @Text $
--- >   [cmd|jq --sort-keys .|]
--- >     & withStdinText rawJson
--- >     & withTimeout 5
---
--- And because stdin is never placed in @argv@, piping a token via
--- 'withStdinText' combined with 'secret' keeps secrets out of @ps@, trace logs,
--- and error messages:
---
--- > run_ $
--- >   [cmd|docker login --username {user} --password-stdin {registry}|]
--- >     & withStdinText token
--- >     & secret
+-- and 'inheritStdio' are plain @Cmd -> Cmd@ modifiers, they compose with
+-- 'runWith_', 'tryRun', and 'execIOWith_' as well.
 
 -- $scoping-and-fs
 --
--- In Bash, @cd subdir@ mutates global process state, which breaks concurrency
--- and leaks if a function returns early. In @hshell@, working directories and
--- command defaults are __lexically scoped__ through 'MonadShell':
+-- 'withCwd' sets a lexically scoped virtual working directory without calling
+-- @setCurrentDirectory@. Nested relative 'withCwd' calls (and relative 'inDir'
+-- modifiers) compose against enclosing scopes; absolute paths override them.
 --
 -- > sh $
 -- >   withCwd repoRoot $
 -- >     withDefaultEnv "GIT_TERMINAL_PROMPT" "0" $
 -- >       withDefaultTimeout 30 $ do
 -- >         run_ [cmd|git fetch origin|]
--- >         -- Nested relative withCwd composes associatively: repoRoot/packages/web
--- >         webSha <- withCwd "packages/web" $ do
--- >           run_ [cmd|npm ci|]
--- >           run @Text [cmd|git rev-parse HEAD|]
--- >         -- Leaving the inner block restores repoRoot automatically!
--- >         -- Per-command modifiers override scoped defaults:
--- >         run_ ([cmd|git gc --aggressive|] & withTimeout 300)
--- >         pure webSha
+-- >         -- Runs in repoRoot/sub:
+-- >         subRev <- withCwd "sub" (run @Text [cmd|git rev-parse HEAD|])
+-- >         -- Back in repoRoot; per-command timeout overrides the default 30s:
+-- >         run_ ([cmd|git gc|] & withTimeout 300)
+-- >         pure subRev
 --
--- === Precedence rule
+-- Scoped combinators ('withCwd', 'withDefaultEnv', 'withDefaultEnvs',
+-- 'withDefaultUnsetEnv', 'withDefaultTimeout', 'withDefaultMaxBytes',
+-- 'withSecretScope') all follow the precedence:
 --
--- All lexical combinators obey one simple rule:
+-- > per-command modifier > inner scope > outer scope
 --
--- > per-command modifier  >  inner lexical scope  >  outer lexical scope
+-- === Pairing 'withCwd' with "Shell.FS"
 --
--- * 'withCwd' \/ 'withCwdOs' \/ 'withCwdText': relative paths resolve against
---   enclosing 'withCwd' scopes (including relative per-command 'inDir'), while
---   absolute paths override them.
--- * 'withDefaultEnv' \/ 'withDefaultEnvs' \/ 'withDefaultUnsetEnv': prepended
---   before inner scopes and per-command 'withEnv' \/ 'unsetEnv'.
--- * 'withDefaultTimeout' \/ 'withDefaultMaxBytes': fill in only when an inner
---   scope or per-command 'withTimeout' \/ 'withMaxBytes' has not set one.
--- * 'withSecretScope': marks every command inside the block as 'secret'.
+-- Because 'withCwd' never mutates the OS working directory, functions from
+-- @System.Directory@ or @Data.ByteString@ would resolve relative paths against
+-- the process cwd instead of 'withCwd'. Use "Shell.FS" (imported qualified as
+-- @FS@) inside 'withCwd' blocks:
 --
--- === Filesystem operations with "Shell.FS"
+-- * Relative paths resolve against 'currentCwd'; absolute paths stay unchanged.
+-- * 'Shell.FS.writeText', 'Shell.FS.writeBytes', and 'Shell.FS.copyFile' create missing parent
+--   directories.
+-- * 'Shell.FS.removePath' deletes files, symlinks, or directory trees recursively
+--   and succeeds if the path does not exist.
+-- * 'Shell.FS.withTempDir' and 'Shell.FS.withTempDirOs' create a temporary directory and
+--   delete it recursively on scope exit.
 --
--- Because 'withCwd' /never/ calls @chdir@, standard functions like
--- @System.Directory.listDirectory@ or @Data.Text.IO.readFile@ with relative
--- paths would look at the OS process cwd instead of your active 'withCwd'
--- block!
---
--- Always pair 'withCwd' with "Shell.FS" (imported qualified as @FS@):
---
--- * Every function resolves relative paths against 'currentCwd' automatically
---   while leaving absolute paths untouched.
--- * 'FS.writeText', 'FS.writeBytes', and 'FS.copyFile' automatically create
---   missing parent directories (matching @xshell@'s DWIM semantics).
--- * 'FS.removePath' removes files, symlinks, or directory trees recursively and
---   succeeds as a no-op if the path does not exist.
--- * 'FS.withTempDir' \/ 'FS.withTempDirOs' creates a unique temporary directory
---   and removes it recursively on scope exit (matching
---   @xshell::Shell::create_temp_dir@), even on 'ExceptT' errors or @Ctrl-C@.
--- * Failures are returned as structured 'FS.FsError' values (operation,
---   resolved path, detail) rather than raw @IOException@s.
---
--- One subtle type detail to keep in mind:
---
--- * Existence queries ('FS.pathExists', 'FS.fileExists', 'FS.dirExists') only
---   need @MonadShell@ and @MonadIO@, so they work directly inside 'sh'.
--- * Fallible operations ('FS.readText', 'FS.writeText', 'FS.listDir',
---   'FS.createDir', 'FS.copyFile', 'FS.removePath') require
---   @MonadError FsError@. Inside 'sh' (where the error type is 'CmdError') or
---   your own @AppError@ monad, lift them with 'FS.fsWith' or handle them
---   locally with 'FS.tryFs':
+-- Existence checks ('Shell.FS.pathExists', 'Shell.FS.fileExists', 'Shell.FS.dirExists') require
+-- only @(MonadShell m, MonadIO m)@ and work directly inside 'sh'. Fallible
+-- operations ('Shell.FS.readText', 'Shell.FS.writeText', 'Shell.FS.readBytes', 'Shell.FS.writeBytes',
+-- 'Shell.FS.listDir', 'Shell.FS.createDir', 'Shell.FS.copyFile', 'Shell.FS.removePath') report errors
+-- in @MonadError FsError@. Inside 'sh' (whose error type is 'CmdError'), lift
+-- them with 'Shell.FS.fsWith' or handle them locally with 'Shell.FS.tryFs':
 --
 -- > import Data.Text (Text)
 -- > import Shell
--- > import Shell.FS qualified as FS
+-- > import Shell.FS qualified
 -- > import Shell.Process (sh)
 -- >
--- > bumpVersion :: FilePath -> Text -> IO (Either CmdError Text)
--- > bumpVersion repo newVer = sh $ withCwd repo $ do
--- >   let liftFs = FS.fsWith (CmdSpawnError "fs" . FS.formatFsError)
--- >   oldVer <- FS.tryFs (FS.readText "VERSION")
--- >   liftFs $ do
--- >     FS.writeText "VERSION" (newVer <> "\n")
--- >     FS.writeText "dist/meta/version.txt" newVer
--- >   run_ [cmd|git add -- VERSION|]
--- >   pure (either (const "<none>") id oldVer)
+-- > writeVersion :: FilePath -> Text -> IO (Either CmdError (Either FS.FsError Text))
+-- > writeVersion dir ver = sh $ withCwd dir $ do
+-- >   prev <- FS.tryFs (FS.readText "VERSION")
+-- >   FS.fsWith (CmdSpawnError "fs" . FS.formatFsError) $
+-- >     FS.writeText "VERSION" (ver <> "\n")
+-- >   pure prev
 
 -- $control-flow
 --
--- Shell scripts are full of fallbacks, early exits, and temporary resources.
--- "Shell" ships four lightweight combinators so control flow stays flat and
--- readable without deep nested @case@ pyramids:
+-- "Shell" provides three small control-flow helpers and re-exports 'MonadMask'
+-- cleanup combinators from @exceptions@:
 --
--- === Fallback with 'orElse'
---
--- Try a primary action; if it fails with any error in @MonadError@, run the
--- fallback:
+-- * 'orElse' runs a fallback action when the primary action fails in
+--   @MonadError@:
 --
 -- > ref <-
 -- >   run @Text [cmd|git describe --tags --exact-match|]
 -- >     `orElse` run @Text [cmd|git rev-parse --short HEAD|]
 --
--- === Probing alternatives with 'firstSuccess' and 'firstSuccessWith'
+-- * 'firstSuccess' and 'firstSuccessWith' try a list of @ExceptT e m a@
+--   actions in order, stopping at the first 'Right' and collecting all errors
+--   in attempt order if every action fails.
 --
--- Try a list of @ExceptT e m a@ strategies left-to-right, short-circuiting on
--- the first success. If /every/ strategy fails, you receive all failure
--- diagnostics in attempt order (no @Monoid@ constraint needed):
+-- * 'earlyReturn' runs an @ExceptT r m r@ block where @throwError value@ exits
+--   the block immediately with @value@:
 --
--- > runtime <-
--- >   firstSuccessWith
--- >     (\errs -> CmdSpawnError "container-runtime" (Text.intercalate "; " (map formatCmdError errs)))
--- >     [ run_ [cmd|podman info|] >> pure ("podman" :: Text)
--- >     , run_ [cmd|docker info|] >> pure ("docker" :: Text)
--- >     , run_ [cmd|nerdctl info|] >> pure ("nerdctl" :: Text)
--- >     ]
---
--- === Flat guard exits with 'earlyReturn'
---
--- Avoid deeply indented @if@\/@else@ chains by exiting an @ExceptT r m r@ block
--- early with @throwError@:
---
--- > checkDirty :: (MonadShell m, MonadError CmdError m) => m Text
--- > checkDirty = earlyReturn $ do
+-- > repoState :: (MonadShell m, MonadError CmdError m) => m Text
+-- > repoState = earlyReturn $ do
 -- >   inRepo <- lift (run @Bool [cmd|git rev-parse --is-inside-work-tree|])
--- >   unless inRepo (throwError "not a git repository")
+-- >   unless inRepo (throwError "not-a-repo")
 -- >   clean <- lift (run @Bool [cmd|git diff --quiet|])
 -- >   when clean (throwError "clean")
 -- >   pure "dirty"
 --
--- === Exception- and error-safe resource scoping ('MonadMask', 'bracket', 'FS.withTempDir')
---
--- Rather than forcing a bespoke @IO@-only resource monad, 't:ShellT' implements
--- 'MonadThrow', 'MonadCatch', and 'MonadMask' (from the GHC boot package
--- @exceptions@), and "Shell" re-exports 'bracket', 'bracket_', 'finally', and
--- 'onException'.
---
--- Using 'MonadMask' instead of @Control.Exception.bracket@ gives you three
--- major advantages inside @hshell@:
---
--- 1. Both @acquire@ and @release@ run in the __same monad__ as your body—so
---    they automatically inherit 'withCwd', 'withDefaultEnv', 'shTrace',
---    middlewares, and typed 'CmdError's.
--- 2. Cleanup runs on __all three exit paths__: normal @Right@ return,
---    'ExceptT' @Left@ short-circuiting, and asynchronous @IO@ exceptions
---    (@Ctrl-C@).
--- 3. Workflows constrained by @(MonadShell m, MonadMask m)@ remain
---    testable with zero IO via @CatchT (State [Cmd])@.
---
--- For temporary directories, "Shell.FS" also provides 'FS.withTempDir' \/
--- 'FS.withTempDirOs' directly on top of 'bracket':
+-- * t'ShellT' derives 'MonadThrow', 'MonadCatch', and 'MonadMask', and
+--   "Shell" re-exports 'bracket', 'bracket_', 'finally', and 'onException'
+--   from @Control.Monad.Catch@. Unlike @Control.Exception.bracket@, these run
+--   acquire and release in the same 'MonadShell' stack (inheriting 'withCwd',
+--   middlewares, and typed errors) and run release on normal exit, 'ExceptT'
+--   'Left' short-circuits, and async exceptions (@Ctrl-C@):
 --
 -- > sh $ FS.withTempDir "hshell-scratch-" $ \tmpDir ->
 -- >   withCwd tmpDir $ do
 -- >     run_ [cmd|git init -q|]
--- >     -- tmpDir is deleted recursively when this block exits,
--- >     -- even if a command fails or the user hits Ctrl-C.
 -- >     run @Text [cmd|git rev-parse --show-toplevel|]
 
--- $scaling-up
+-- $applications
 --
--- Most scripting libraries force a choice: easy one-off scripts, /or/ clean
--- integration into a larger application. @hshell@ supports a smooth three-tier
--- progression without rewriting your commands:
+-- You do not need to adopt t'ShellT' to use @hshell@ in an existing codebase.
+-- There are three levels of integration:
 --
--- === Tier 1: Standalone scripts ('sh' and 'shTrace')
+-- === 1. Standalone scripts
 --
--- Import "Shell", "Shell.FS", and "Shell.Process". Write your script directly
--- in @sh $ withCwd ... $ do ...@. Fast to write, great for @xtask@-style repo
--- automation, release scripts, and developer CLIs.
+-- Import "Shell", "Shell.FS", and "Shell.Process" and run blocks with 'sh' or
+-- 'shTrace'.
 --
--- === Tier 2: Zero-stack-change adoption in existing @IO@ apps
+-- === 2. Existing @MonadIO@ applications (no stack changes)
 --
--- Already have a @type App = ReaderT Config (ExceptT AppError IO)@ and don't
--- want to touch your monad transformer stack? Use 'execIO', 'execIO_',
--- 'execIOWith', 'execIOWith_', or 'tryExecIO' from "Shell.Process":
+-- In an existing @ReaderT Config (ExceptT AppError IO)@ stack, call
+-- 'execIOWith' \/ 'execIOWith_' from "Shell.Process" to map 'CmdError' into
+-- your domain error type:
 --
 -- > import Data.Text (Text)
 -- > import Shell
--- > import Shell.FS qualified as FS
 -- > import Shell.Process (execIOWith, execIOWith_)
 -- >
--- > data AppError = AppCmdErr CmdError | AppFsErr FS.FsError
+-- > data AppError = AppCmdErr CmdError
 -- > type App = ReaderT Config (ExceptT AppError IO)
 -- >
 -- > stageFiles :: FilePath -> [OsPath] -> App Text
@@ -620,36 +481,24 @@ import Shell.Process (
 -- >   execIOWith_ AppCmdErr ([cmd|git add -- {files...}|] & inDir repo)
 -- >   execIOWith @Text AppCmdErr ([cmd|git rev-parse HEAD|] & inDir repo)
 --
--- You immediately get compile-time @[cmd|...|]@ safety, structured 'CmdError'
--- mapping, concurrent stdin piping, and process-group timeouts with zero
--- architectural churn.
+-- If your monad does not implement @MonadError@ (for example @RIO@ or
+-- @effectful@), use 'tryExecIO', which requires only @MonadIO@ and returns
+-- @m (Either CmdError a)@.
 --
--- === Tier 3: Testable, middleware-driven services (import only "Shell")
+-- === 3. Middleware-driven and unit-testable services
 --
--- For long-lived services, CI orchestrators, or libraries where observability
--- and deterministic unit tests matter:
+-- Import only "Shell" in business logic modules, constrain functions with
+-- @(MonadShell m, MonadError MyErr m)@, and call 'runWith' \/ 'runWith_'.
+-- Wire 'localProcessRunner' and any 'Middleware's at the entrypoint (@Main@):
 --
--- 1. Business logic modules import __only__ "Shell" (and optionally "Shell.FS"),
---    /never/ "Shell.Process".
--- 2. Functions constrain their monad with @MonadShell m@ and
---    @MonadError MyErr m@, calling 'runWith' \/ 'runWith_'.
--- 3. At the edge (@Main@), wire 'localProcessRunner' wrapped in WAI-style
---    'Middleware's ('traceToStderr', 'envOverlayMiddleware', metrics, audit
---    logs) via 'runShellT'—or embed a 't:ShellEnv' field directly inside your
---    own @ReaderT AppEnv IO@ \/ @RIO AppEnv@ using 'mkShellEnv',
---    'shellEnvLocalCmd', and 'shellEnvLocalCwd' without stacking 't:ShellT'.
--- 4. In tests, pass a pure @Runner (State [Cmd])@ to 'runShellT' and test the
---    entire workflow—including 'withCwd', 'withDefaultEnv', and
---    'withSecretScope'—with zero subprocesses!
---
--- > -- In your domain module (imports ONLY Shell):
--- > syncBranch :: (MonadShell m, MonadError MyErr m) => FilePath -> Text -> m Text
--- > syncBranch repo branch =
+-- > -- Domain module (imports only Shell):
+-- > fetchHead :: (MonadShell m, MonadError MyErr m) => FilePath -> Text -> m Text
+-- > fetchHead repo branch =
 -- >   withCwd repo $ withDefaultEnv "GIT_TERMINAL_PROMPT" "0" $ do
 -- >     runWith_ MyCmdErr [cmd|git fetch --no-tags origin {branch}|]
 -- >     runWith @Text MyCmdErr [cmd|git rev-parse FETCH_HEAD|]
 -- >
--- > -- In Main.hs (imports Shell.Process):
+-- > -- Main.hs (imports Shell.Process):
 -- > prodRunner :: Runner IO
 -- > prodRunner =
 -- >   composeMiddleware
@@ -657,147 +506,195 @@ import Shell.Process (
 -- >     , envOverlayMiddleware [("LC_ALL", Just "C")]
 -- >     ]
 -- >     localProcessRunner
+--
+-- A custom 'Middleware' is just @Runner m -> Runner m@:
+--
+-- > timingMiddleware :: Middleware IO
+-- > timingMiddleware next c = do
+-- >   t0 <- getMonotonicTimeNSec
+-- >   res <- next c
+-- >   t1 <- getMonotonicTimeNSec
+-- >   let ms = (t1 - t0) `div` 1000000
+-- >   TIO.hPutStrLn stderr ("[" <> Text.pack (show ms) <> "ms] " <> renderCmd c)
+-- >   pure res
+--
+-- If your application already uses @ReaderT AppEnv IO@ or @RIO AppEnv@ and you
+-- prefer not to stack t'ShellT', embed a t'ShellEnv' field in @AppEnv@ and
+-- delegate 'MonadShell' to 'mkShellEnv', 'shellEnvExec', 'shellEnvLocalCmd',
+-- 'shellEnvLocalCwd', and 'shellEnvCwd'.
+--
+-- === 4. Effect systems (@effectful@, @eff@, etc.)
+--
+-- Because t'Cmd' is pure data and t'ShellT' works over any @Monad m@,
+-- integrating @hshell@ into an effect system takes a single-constructor
+-- first-order effect (@ExecCmd@) and a two-line @shEff@ launcher (the @Eff@
+-- counterpart of 'sh'):
+--
+-- > -- Adapter using effectful-core:
+-- > data ShellEff :: Effect where
+-- >   ExecCmd :: Cmd -> ShellEff m (Either CmdError CmdOutput)
+-- >
+-- > type instance DispatchOf ShellEff = Dynamic
+-- >
+-- > runShellWith :: (IOE :> es) => Runner IO -> Eff (ShellEff : es) a -> Eff es a
+-- > runShellWith runner = interpret_ $ \case
+-- >   ExecCmd c -> liftIO (runner c)
+-- >
+-- > runShellPure
+-- >   :: (Cmd -> Either CmdError CmdOutput)
+-- >   -> Eff (ShellEff : es) a
+-- >   -> Eff es (a, [Cmd])
+-- > runShellPure respond = reinterpret_ (runState @[Cmd] []) $ \case
+-- >   ExecCmd c -> modify (<> [c]) >> pure (respond c)
+-- >
+-- > shEff
+-- >   :: (ShellEff :> es, Error AppErr :> es, Show AppErr)
+-- >   => ExceptT CmdError (ShellT (Eff es)) a
+-- >   -> Eff es a
+-- > shEff action =
+-- >   runShellT (send . ExecCmd) (runExceptT action)
+-- >     >>= either (throwError . AppCmdErr) pure
+-- >
+-- > fetchHeadEff :: (ShellEff :> es, Error AppErr :> es, Show AppErr) => FilePath -> Eff es Text
+-- > fetchHeadEff repo = shEff $ withCwd repo $ withDefaultTimeout 30 $ do
+-- >   run_ [cmd|git fetch --no-tags origin|]
+-- >   run @Text [cmd|git rev-parse FETCH_HEAD|]
+--
+-- Inside @shEff@, all of @hshell@ ('run', 'run_', 'runLive', 'withCwd',
+-- 'withDefaultEnv', "Shell.FS", and 'bracket') works directly without orphan
+-- instances or wrapper boilerplate, while outer code runs with
+-- @runShellWith (traceToStderr localProcessRunner)@ in @IO@ or
+-- @runPureEff . runShellPure fake@ in tests. The same @ExecCmd@ + @shEff@
+-- pattern works in @hasura\/eff@ (@Control.Effect@). If a function heavily
+-- interleaves shell commands with other @Eff@ operations, you can also store
+-- t'ShellScope' directly in @Reader ShellScope@ using 'emptyShellScope',
+-- 'applyShellScope', 'pushScopeCmd', and 'pushScopeCwd'.
 
 -- $best-practices
 --
--- Follow these guidelines to get the most out of @hshell@ and avoid subtle
--- pitfalls:
---
--- 1. __Keep "Shell.Process" at the application boundary.__ In multi-module
---    projects, only @Main@ (or dedicated CLI entrypoints) should import
---    "Shell.Process". Keeping core modules on "Shell" makes it impossible for a
---    nested helper to silently bypass logging middlewares or test fakes.
--- 2. __Always separate untrusted positional arguments with @--@.__ @[cmd|...|]@
---    eliminates shell injection, /not/ option injection: if a filename or
---    branch name starts with @-@ (like @--upload-pack=...@), the target tool
---    may interpret it as a flag. Write @[cmd|git add -- {files...}|]@ and
---    @[cmd|rm -rf -- {dir}|]@.
--- 3. __Never reach for @\/bin\/sh -c@ unless you genuinely need shell syntax.__
---    Pipes can usually be replaced by Haskell data flow (capture output in
---    Haskell, pass via 'withStdinText'), and globs by 'FS.listDir' or
---    @git ls-files -z@.
--- 4. __Pair 'withCwd' with "Shell.FS"—never mix raw relative @System.Directory@
---    calls inside 'withCwd'.__ Because 'withCwd' is virtual and thread-safe,
---    @Data.ByteString.readFile "foo"@ ignores it. Use @FS.readText@,
---    @FS.writeText@, @FS.fileExists@, etc., or resolve explicitly with
---    'FS.resolvePath'. Never call global @setCurrentDirectory@.
--- 5. __Use @Bool@ and @Maybe a@ for expected non-zero exits, not
---    'ignoreStatus'.__ @run \@Bool@ and @run \@(Maybe Text)@ turn 'CmdFailed'
---    into @False@ \/ @Nothing@ while still propagating 'CmdSpawnError',
---    'CmdTimeout', and 'CmdDecodeError'. Reserve 'ignoreStatus' + @CmdOutput@
---    for tools with multi-code protocols (like @diff@ or @grep@).
--- 6. __Use @NullSeparated [OsPath]@ for arbitrary file lists.__ Filenames on
---    POSIX can contain newlines and non-UTF-8 bytes. Prefer
---    @run \@(NullSeparated [OsPath]) [cmd|git ls-files -z|]@ or
---    @[cmd|find . -maxdepth 2 -print0|]@ over line-splitting UTF-8 'Text'.
--- 7. __Mark sensitive commands with 'secret' (or 'withSecretScope') and prefer
---    'withStdinText' over argv for tokens.__ 'secret' redacts arguments in
---    'renderCmd', 'traceToStderr', and 'CmdError'; passing secrets on stdin
---    also hides them from OS process tables (@ps@).
--- 8. __Set a 'withDefaultTimeout' in automation and services.__ A wedged
---    network command without a timeout can hang a CI worker indefinitely.
---    Because 'localProcessRunner' creates a dedicated process group, timeouts
---    clean up child processes too.
--- 9. __Map errors into a domain ADT with 'runWith' and 'FS.fsWith'.__ Keep
---    'CmdError' and 'FS.FsError' typed in your application error sum type
---    instead of throwing untyped @IOException@s or discarding stderr.
--- 10. __Use 'bracket' \/ 'finally' (re-exported by "Shell") and
---     'FS.withTempDir' for cleanup.__ Avoid raw @Control.Exception.bracket@
---     (which is @IO@-only) or manual @rm -rf@ at the end of a script:
---     'MonadMask' guarantees cleanup runs on 'ExceptT' @Left@ failures and
---     @Ctrl-C@ while staying inside your active 'withCwd' and middleware stack.
+-- * Import "Shell.Process" only at entrypoints (@Main@ or CLI scripts). Core
+--   modules that import only "Shell" cannot bypass middlewares or test fakes.
+-- * Put @--@ before untrusted positional arguments (such as filenames or branch
+--   names): @[cmd|git add -- {files...}|]@. @[cmd|...|]@ prevents shell
+--   injection, not option injection when a value starts with @-@.
+-- * Do not mix relative @System.Directory@ or @Data.ByteString@ file calls
+--   inside 'withCwd'. Use "Shell.FS" or resolve paths with 'Shell.FS.resolvePath'.
+--   Never call @setCurrentDirectory@.
+-- * Use @run \@Bool@ and @run \@(Maybe a)@ for expected non-zero exits instead
+--   of 'ignoreStatus', so spawn errors and timeouts still fail.
+-- * Use @NullSeparated [OsPath]@ with @-z@ \/ @-print0@ when listing arbitrary
+--   paths on POSIX, because filenames can contain newlines and non-UTF-8 bytes.
+-- * Mark credential-bearing commands with 'secret' (or 'withSecretScope'), and
+--   pass tokens via 'withStdinText' when the tool supports it so secrets stay
+--   out of both logs and process argument tables.
+-- * Set 'withDefaultTimeout' around external network or build commands in
+--   automated jobs.
+-- * Use 'bracket' \/ 'finally' (from "Shell") and 'Shell.FS.withTempDir' for cleanup
+--   instead of @Control.Exception.bracket@, so cleanup runs on 'ExceptT'
+--   failures as well as exceptions.
 
 -- $examples
---
--- The four worked examples below put everything together in progressively more
--- interesting scenarios. Each one is self-contained and demonstrates idiomatic
--- @hshell@ patterns.
 
--- $example-repo-health
+-- $example-word-freq
 --
--- A fun little "repo vibe check" script that inspects a git repository using
--- @[cmd|...|]@, 'FromResult' return-type polymorphism (@Bool@, @Text@,
--- @NullSeparated [OsPath]@, @Value@), '(?.)' JSON lookup, and 'orElse'—no
--- @awk@, @sed@, or @jq@ required:
+-- In June 1986, Jon Bentley's /Programming Pearls/ column in
+-- /Communications of the ACM/ asked Donald Knuth to write a program that reads
+-- a text file and prints the @n@ most frequent words with their counts. Knuth wrote a 10-page
+-- Pascal program with a custom hash trie. Asked to review it, Doug McIlroy
+-- answered with a six-line Unix pipeline:
+--
+-- > tr -cs A-Za-z '\n' | tr A-Z a-z | sort | uniq -c | sort -rn | sed ${1}q
+--
+-- Because @[cmd|...|]@ produces pure t'Cmd' values, you can put the stages in
+-- an ordinary Haskell list and fold them with 'withStdin' (no @\/bin\/sh -c@).
+-- Setting @LC_ALL=C@ via 'withDefaultEnv' keeps @tr@ and @sort@ byte-oriented
+-- across macOS and Linux, and @head -n {n}@ exits early cleanly because
+-- 'localProcessRunner' absorbs @EPIPE@ on stdin:
 --
 -- > {-# LANGUAGE OverloadedStrings, QuasiQuotes #-}
 -- >
--- > module RepoHealth (RepoReport (..), inspectRepo) where
+-- > module WordFreq (topWords) where
 -- >
--- > import Data.Aeson (Value)
+-- > import Control.Monad (foldM)
+-- > import Data.ByteString (ByteString)
 -- > import Data.Text (Text)
--- > import Data.Text qualified as Text
 -- > import Shell
+-- > import Shell.FS qualified
 -- > import Shell.Process (sh)
 -- >
--- > data RepoReport = RepoReport
--- >   { reportRef :: Text
--- >   , reportClean :: Bool
--- >   , reportTrackedFiles :: Int
--- >   , reportLatestCommit :: Text
--- >   , reportOpenPrTitle :: Maybe Text
--- >   }
--- >   deriving (Show)
+-- > topWords :: Int -> FilePath -> IO (Either CmdError [Text])
+-- > topWords n path = sh $ withDefaultEnv "LC_ALL" "C" $ do
+-- >   input <- FS.fsWith (CmdSpawnError "fs" . FS.formatFsError) (FS.readBytes path)
+-- >   ranked <-
+-- >     foldM
+-- >       (\bytes stage -> run @ByteString (stage & withStdin bytes))
+-- >       input
+-- >       [ [cmd|tr -cs A-Za-z '\n'|]
+-- >       , [cmd|tr A-Z a-z|]
+-- >       , [cmd|sort|]
+-- >       , [cmd|uniq -c|]
+-- >       , [cmd|sort -rn|]
+-- >       ]
+-- >   run @[Text] ([cmd|head -n {n}|] & withStdin ranked)
+
+-- $example-line-count
+--
+-- Count lines of tracked files grouped by file extension in a git repository.
+-- This replaces a @git ls-files -z | xargs -0 wc -l | awk ...@ pipeline,
+-- handles filenames containing spaces or newlines via @NullSeparated [OsPath]@,
+-- and skips paths that are deleted in the worktree or point to submodules:
+--
+-- > {-# LANGUAGE OverloadedStrings, QuasiQuotes #-}
 -- >
--- > inspectRepo :: FilePath -> IO (Either CmdError RepoReport)
--- > inspectRepo repo = sh $ withCwd repo $ withDefaultTimeout 15 $ do
--- >   -- Prefer exact tag name; fall back to branch name, then short SHA.
--- >   ref <-
--- >     run @Text [cmd|git describe --tags --exact-match|]
--- >       `orElse` run @Text [cmd|git symbolic-ref --short HEAD|]
--- >       `orElse` run @Text [cmd|git rev-parse --short HEAD|]
+-- > module LineCount (countByExtension) where
 -- >
--- >   -- Exit 0 -> True (clean), non-zero -> False (dirty); spawn/timeout still fail!
--- >   clean <- run @Bool [cmd|git diff --quiet|]
+-- > import Control.Monad (foldM)
+-- > import Data.ByteString qualified as BS
+-- > import Data.List (sortOn)
+-- > import Data.Map.Strict qualified as Map
+-- > import Data.Ord (Down (..))
+-- > import Data.Text qualified as Text
+-- > import Shell
+-- > import Shell.FS qualified
+-- > import Shell.Process (sh)
+-- > import System.FilePath (takeExtension)
 -- >
--- >   -- NUL-separated OsPaths safely handle filenames with newlines or non-UTF-8 bytes.
--- >   NullSeparated tracked <- run @(NullSeparated [OsPath]) [cmd|git ls-files -z|]
--- >
--- >   subject <- run @Text [cmd|git log -1 --pretty=%s|]
--- >
--- >   -- Optional GitHub CLI check: if no PR exists (non-zero exit), returns Nothing.
--- >   mPrJson <-
--- >     run @(Maybe Value) [cmd|gh pr view --json title,state|]
--- >       `orElse` pure Nothing
--- >   let prTitle = do
--- >         val <- mPrJson
--- >         title <- val ?. "title" >>= asText
--- >         state <- val ?. "state" >>= asText
--- >         pure (title <> " [" <> Text.toLower state <> "]")
--- >
--- >   pure
--- >     RepoReport
--- >       { reportRef = ref
--- >       , reportClean = clean
--- >       , reportTrackedFiles = length tracked
--- >       , reportLatestCommit = if Text.null subject then "(no commits)" else subject
--- >       , reportOpenPrTitle = prTitle
--- >       }
+-- > countByExtension :: FilePath -> IO (Either CmdError [(String, Int)])
+-- > countByExtension repo = sh $ withCwd repo $ do
+-- >   NullSeparated files <- run @(NullSeparated [OsPath]) [cmd|git ls-files -z|]
+-- >   counts <- foldM addFile Map.empty files
+-- >   pure (sortOn (Down . snd) (Map.toList counts))
+-- >  where
+-- >   addFile acc path = do
+-- >     mBytes <- FS.tryFs (FS.readBytesOs path)
+-- >     case mBytes of
+-- >       Left _ -> pure acc
+-- >       Right bs ->
+-- >         let ext = case takeExtension (Text.unpack (osToTextLossy path)) of
+-- >               "" -> "(none)"
+-- >               e -> e
+-- >             lineCount = BS.count 0x0a bs
+-- >          in pure (Map.insertWith (+) ext lineCount acc)
 
 -- $example-worktree
 --
--- Suppose you want to run tests or benchmarks against an older commit /without/
--- disturbing your dirty working tree, and write a summary file back to your
--- repo. Pairing 'FS.withTempDir' with 'bracket' inside a single 'shTrace' +
--- 'withCwd' scope guarantees the temporary worktree and directory are always
--- pruned in strict LIFO order—on success, on 'CmdError' failure, or on
--- @Ctrl-C@—while inheriting tracing, timeouts, and 'withCwd' everywhere:
+-- Check out a commit into a temporary git worktree and run the test suite
+-- against it without touching your current working tree. 'Shell.FS.withTempDir' and
+-- 'bracket' remove the worktree and directory whether the tests pass, fail
+-- with 'CmdError', or are interrupted with @Ctrl-C@:
 --
 -- > {-# LANGUAGE OverloadedStrings, QuasiQuotes #-}
 -- >
--- > module WorktreeBench (withGitWorktree, runInWorktree) where
+-- > module WorktreeTest (withGitWorktree, testCommit) where
 -- >
 -- > import Control.Monad (void)
 -- > import Control.Monad.Except (MonadError)
 -- > import Control.Monad.IO.Class (MonadIO)
 -- > import Data.Text (Text)
 -- > import Shell
--- > import Shell.FS qualified as FS
+-- > import Shell.FS qualified
 -- > import Shell.Process (shTrace)
--- > import System.FilePath ((</>))
 -- >
--- > -- | Checkout @ref@ into an ephemeral git worktree under the active 'withCwd'
--- > -- repository and guarantee @git worktree remove@ + temp-dir cleanup on exit.
 -- > withGitWorktree
 -- >   :: (MonadShell m, MonadError CmdError m, MonadIO m, MonadMask m)
 -- >   => Text -> (FilePath -> m a) -> m a
@@ -808,154 +705,74 @@ import Shell.Process (
 -- >       (\dir -> void (tryRun @() [cmd|git worktree remove --force -- {dir}|]))
 -- >       use
 -- >
--- > -- | Build a commit in isolation and save the git rev + marker via Shell.FS.
--- > runInWorktree :: FilePath -> Text -> IO (Either CmdError Text)
--- > runInWorktree repo ref =
+-- > testCommit :: FilePath -> Text -> IO (Either CmdError Text)
+-- > testCommit repo ref =
 -- >   shTrace $ withCwd repo $ withDefaultTimeout 300 $
--- >     withGitWorktree ref $ \wtDir -> do
--- >       sha <- withCwd wtDir $ do
--- >         rev <- run @Text [cmd|git rev-parse --short HEAD|]
+-- >     withGitWorktree ref $ \wtDir ->
+-- >       withCwd wtDir $ do
+-- >         sha <- run @Text [cmd|git rev-parse --short HEAD|]
 -- >         runLive [cmd|cabal test all|]
--- >         pure rev
--- >       -- Still inside `withCwd repo`, so relative FS.writeText writes into repo/reports/.
--- >       FS.fsWith (CmdSpawnError "fs" . FS.formatFsError) $
--- >         FS.writeText ("reports" </> "last-verified.txt") ("verified " <> ref <> " (" <> sha <> ")\n")
--- >       pure sha
-
--- $example-middleware
---
--- Because 'Middleware' is simply @Runner m -> Runner m@ (just like WAI
--- middlewares), you can stack cross-cutting behavior—tracing, timing, retries,
--- metrics, default environment overlays—without touching a single command call
--- site.
---
--- Below, we write a 10-line timing middleware, stack it with 'traceToStderr'
--- and 'envOverlayMiddleware', probe for an available container runtime with
--- 'firstSuccessWith', and push an image with 'withSecretScope' +
--- 'withStdinText' so credentials never appear in logs or @argv@:
---
--- > {-# LANGUAGE OverloadedStrings, QuasiQuotes #-}
--- >
--- > module ContainerDeploy (deployImage) where
--- >
--- > import Control.Monad.Except (runExceptT)
--- > import Data.Text (Text)
--- > import Data.Text qualified as Text
--- > import Data.Text.IO qualified as TIO
--- > import GHC.Clock (getMonotonicTimeNSec)
--- > import Shell
--- > import Shell.Process (localProcessRunner)
--- > import System.IO (stderr)
--- >
--- > -- | WAI-style middleware that records wall-clock duration and exit status
--- > -- of every command (automatically respecting 'secret' via 'renderCmd').
--- > timingMiddleware :: Middleware IO
--- > timingMiddleware next c = do
--- >   t0 <- getMonotonicTimeNSec
--- >   res <- next c
--- >   t1 <- getMonotonicTimeNSec
--- >   let ms = (t1 - t0) `div` 1000000
--- >       tag = case res of
--- >         Right _ -> "ok"
--- >         Left (CmdTimeout _ s) -> "timeout(" <> Text.pack (show s) <> "s)"
--- >         Left (CmdFailed _ ec _ _) -> "exit(" <> Text.pack (show ec) <> ")"
--- >         Left _ -> "error"
--- >   TIO.hPutStrLn stderr ("  [" <> tag <> " in " <> Text.pack (show ms) <> "ms] " <> renderCmd c)
--- >   pure res
--- >
--- > deployRunner :: Runner IO
--- > deployRunner =
--- >   composeMiddleware
--- >     [ traceToStderr
--- >     , timingMiddleware
--- >     , envOverlayMiddleware
--- >         [ ("DOCKER_BUILDKIT", Just "1")
--- >         , ("LC_ALL", Just "C")
--- >         ]
--- >     ]
--- >     localProcessRunner
--- >
--- > deployImage :: FilePath -> Text -> Text -> Text -> IO (Either CmdError ())
--- > deployImage repo registry user token =
--- >   runShellT deployRunner $ runExceptT $
--- >     withCwd repo $ withDefaultTimeout 180 $ do
--- >       -- Probe available container engines, keeping all error details if none work.
--- >       engine <-
--- >         firstSuccessWith
--- >           (\errs -> CmdSpawnError "container" (Text.intercalate " | " (map formatCmdError errs)))
--- >           [ run_ [cmd|podman info|] >> pure ("podman" :: Text)
--- >           , run_ [cmd|docker info|] >> pure ("docker" :: Text)
--- >           ]
--- >
--- >       sha <- run @Text [cmd|git rev-parse --short HEAD|]
--- >       let image = registry <> "/my-app:" <> sha
--- >
--- >       run_ [cmd|{engine} build -t {image} .|]
--- >
--- >       -- Everything inside withSecretScope is redacted in traceToStderr and timingMiddleware.
--- >       withSecretScope $
--- >         run_ $
--- >           [cmd|{engine} login --username {user} --password-stdin {registry}|]
--- >             & withStdinText token
--- >
--- >       run_ [cmd|{engine} push {image}|]
+-- >         pure sha
 
 -- $example-testing
 --
--- Here is the payoff of keeping "Shell.Process" out of your business logic.
--- Because 't:ShellT' implements 'MonadShell' (including lexical scoping) for
--- /any/ underlying monad @m@, you can run a full multi-step workflow—with
--- nested 'withCwd', 'withDefaultEnv', 'withDefaultTimeout', and
--- 'withSecretScope'—inside a pure @State [Cmd]@ monad with __zero IO__:
+-- A release-tagging function that checks for a clean working tree (both
+-- unstaged and staged changes), reads @HEAD@, and creates an annotated tag.
+-- Because it imports only "Shell" and constrains @MonadShell m@, it can be
+-- tested in pure @State [Cmd]@ without spawning @git@:
 --
 -- > {-# LANGUAGE OverloadedStrings, QuasiQuotes #-}
 -- >
--- > module ReleaseTest (ReleaseErr (..), tagRelease, testTagRelease) where
+-- > module ReleaseTagTest (TagErr (..), createReleaseTag, testCleanRepo, testDirtyRepo) where
 -- >
+-- > import Control.Monad (when)
 -- > import Control.Monad.Except (MonadError (..), runExceptT)
 -- > import Control.Monad.Trans.State.Strict (State, modify', runState)
 -- > import Data.Text (Text)
 -- > import Shell
 -- >
--- > data ReleaseErr
+-- > data TagErr
 -- >   = DirtyWorktree
--- >   | ReleaseCmdErr CmdError
+-- >   | TagCmdErr CmdError
 -- >   deriving (Eq, Show)
 -- >
--- > -- | Purely polymorphic business logic: imports ONLY "Shell".
--- > tagRelease :: (MonadShell m, MonadError ReleaseErr m) => FilePath -> Text -> m Text
--- > tagRelease repo version =
+-- > createReleaseTag :: (MonadShell m, MonadError TagErr m) => FilePath -> Text -> m Text
+-- > createReleaseTag repo version =
 -- >   withCwd repo $
 -- >     withDefaultEnv "GIT_TERMINAL_PROMPT" "0" $
 -- >       withDefaultTimeout 30 $ do
--- >         clean <- runWith @Bool ReleaseCmdErr [cmd|git diff --quiet|]
--- >         if not clean
--- >           then throwError DirtyWorktree
--- >           else do
--- >             sha <- runWith @Text ReleaseCmdErr [cmd|git rev-parse --short HEAD|]
--- >             runWith_ ReleaseCmdErr [cmd|git tag -a -m "Release {version}" {version} {sha}|]
--- >             pure sha
+-- >         unstagedClean <- runWith @Bool TagCmdErr [cmd|git diff --quiet|]
+-- >         stagedClean   <- runWith @Bool TagCmdErr [cmd|git diff --cached --quiet|]
+-- >         when (not unstagedClean || not stagedClean) (throwError DirtyWorktree)
+-- >         sha <- runWith @Text TagCmdErr [cmd|git rev-parse --short HEAD|]
+-- >         runWith_ TagCmdErr [cmd|git tag -a -m "Release {version}" {version} {sha}|]
+-- >         pure sha
 -- >
--- > -- | Zero-IO test harness recording every Cmd and replaying canned responses.
--- > testTagRelease :: (Either ReleaseErr Text, [Cmd])
--- > testTagRelease =
--- >   let fakeRunner :: Runner (State [Cmd])
--- >       fakeRunner c = do
--- >         modify' (<> [c])
--- >         pure $ case cmdArgsLossy c of
--- >           ["diff", "--quiet"] -> Right (CmdOutput 0 "" "")
--- >           ["rev-parse", "--short", "HEAD"] -> Right (CmdOutput 0 "c0ffee1\n" "")
--- >           ("tag" : _) -> Right (CmdOutput 0 "" "")
--- >           _ -> Left (CmdSpawnError (renderCmd c) "unexpected command")
--- >    in runState
--- >         (runShellT fakeRunner (runExceptT (tagRelease "/repo" "v1.2.0")))
--- >         []
+-- > runFake :: (Cmd -> Either CmdError CmdOutput) -> FilePath -> Text -> (Either TagErr Text, [Cmd])
+-- > runFake respond repo version =
+-- >   let runner :: Runner (State [Cmd])
+-- >       runner c = modify' (<> [c]) >> pure (respond c)
+-- >    in runState (runShellT runner (runExceptT (createReleaseTag repo version))) []
+-- >
+-- > testCleanRepo :: (Either TagErr Text, [Cmd])
+-- > testCleanRepo = runFake respond "/repo" "v1.2.0"
+-- >  where
+-- >   respond c = case cmdArgsLossy c of
+-- >     ["diff", "--quiet"] -> Right (CmdOutput 0 "" "")
+-- >     ["diff", "--cached", "--quiet"] -> Right (CmdOutput 0 "" "")
+-- >     ["rev-parse", "--short", "HEAD"] -> Right (CmdOutput 0 "c0ffee1\n" "")
+-- >     ("tag" : _) -> Right (CmdOutput 0 "" "")
+-- >     _ -> Left (CmdSpawnError (renderCmd c) "unexpected command")
+-- >
+-- > testDirtyRepo :: (Either TagErr Text, [Cmd])
+-- > testDirtyRepo = runFake respond "/repo" "v1.2.0"
+-- >  where
+-- >   respond c = case cmdArgsLossy c of
+-- >     ["diff", "--quiet"] -> Left (CmdFailed (renderCmd c) 1 "" "")
+-- >     ["diff", "--cached", "--quiet"] -> Right (CmdOutput 0 "" "")
+-- >     _ -> Left (CmdSpawnError (renderCmd c) "unexpected command")
 --
--- Running @testTagRelease@ completes in microseconds without touching disk or
--- spawning @git@, returning:
---
--- * @Right "c0ffee1"@ as the result, and
--- * The exact list of three 't:Cmd' values—complete with resolved 'cmdCwd'
---   (@Just "\/repo"@), 'cmdEnv' (@GIT_TERMINAL_PROMPT=0@), 'cmdTimeoutSeconds'
---   (@Just 30@), and exact 'cmdArgsLossy'—ready for Hspec or QuickCheck
---   assertions.
+-- @testCleanRepo@ returns @Right "c0ffee1"@ along with the four recorded t'Cmd'
+-- values (each carrying @cmdCwd == Just "\/repo"@, @GIT_TERMINAL_PROMPT=0@, and
+-- @cmdTimeoutSeconds == Just 30@). @testDirtyRepo@ stops before @git tag@ and
+-- returns @Left DirtyWorktree@.

@@ -1,11 +1,11 @@
 {-# LANGUAGE TemplateHaskellQuotes #-}
 
--- | Compile-time @[cmd|...|]@ QuasiQuoter producing pure, Monad-agnostic 'Shell.Cmd.Cmd' values.
+-- | Compile-time @[cmd|...|]@ QuasiQuoter producing pure 'Shell.Cmd.Cmd' values.
 --
--- * Tokenizes at compile time; never spawns @\/bin\/sh -c@.
--- * Unquoted @{var...}@ tokens expand via 'ToArgs' (@[a]@, @Maybe a@, @NonEmpty a@ -> 0..N arguments).
--- * Single @{var}@, quoted, or in-word @{var}@ interpolations convert via 'ToArg' into strictly 1 argument.
--- * Escape literal braces with @{{@ and @}}@ (e.g. @{target}^{{commit}}@).
+-- * Tokenizes at compile time without invoking @\/bin\/sh -c@.
+-- * @{var}@ converts a single value via 'ToArg' into one argument.
+-- * Unquoted standalone @{var...}@ expands @[a]@, @Maybe a@, or @NonEmpty a@ via 'ToArgs'.
+-- * @{{@ and @}}@ produce literal braces.
 module Shell.QQ (
   cmd,
 ) where
@@ -18,9 +18,7 @@ import Shell.Cmd qualified as Cmd
 
 -- | Compile-time command QuasiQuoter.
 --
--- @
--- [cmd|git fetch --no-tags -- {url} +refs/heads/{branch}:{target}|] :: Cmd
--- @
+-- > [cmd|git fetch --no-tags -- {url} +refs/heads/{branch}:{target}|] :: Cmd
 cmd :: QuasiQuoter
 cmd =
   QuasiQuoter
