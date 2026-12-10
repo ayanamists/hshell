@@ -27,6 +27,10 @@
 --
 -- == Non-Goals
 --
+-- * Be a better bash: @hshell@ is a subprocess library for Haskell programs,
+--   not an interactive shell or a Haskell reimplementation of POSIX coreutils
+--   (@ls@, @grep@, @sed@, @awk@). Use normal Haskell code and external tools
+--   together instead of mirroring Unix commands in a DSL.
 -- * Shell syntax evaluation: @[cmd|...|]@ does not expand globs, pipes, or
 --   redirections. Use "Shell.FS", 'withStdin', or invoke @\/bin\/sh -c@
 --   explicitly when shell syntax is needed.
