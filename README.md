@@ -10,7 +10,7 @@ Commands are built as pure `Cmd` values with a compile-time `[cmd|...|]` QuasiQu
 - Outputs are decoded by return type (`FromResult`: `()`, `Text`, `[Text]`, `ByteString`, `OsPath`, `NullSeparated [OsPath]`, `Value`, `Json a`). Non-zero exit codes fail with `CmdError` unless you use `check`, `runMaybe`, or `ignoreStatus`.
 - `withCwd`, `withDefaultEnv`, `withDefaultTimeout`, and `withSecretScope` scope defaults lexically without calling `setCurrentDirectory` (`per-command > inner scope > outer scope`).
 - `Shell.FS` provides filesystem operations (`readText`, `writeText`, `readBytes`, `writeBytes`, `listDir`, `createDir`, `copyFile`, `removePath`, `withTempDir`, and existence checks) that follow `withCwd` and return `FsError`.
-- `Shell.Process` isolates local execution (`localProcessRunner`, `Sh` / `sh` / `shTrace`, `execIO*`, concurrent stdin/stdout/stderr piping, process-group timeouts, and live/interactive `StdioConfig` via `runLive` / `runInteractive`). Core modules can import only `Shell` so middlewares and pure `State` test runners intercept every command.
+- `Shell.Process` isolates local execution (`localProcessRunner`, `runShell` / `runShellTrace`, `Sh` / `sh` / `shTrace`, concurrent stdin/stdout/stderr piping, process-group timeouts, and live/interactive `StdioConfig` via `runLive` / `runInteractive`). Core modules can import only `Shell` so middlewares and pure `State` test runners intercept every command.
 
 ## Usage
 
@@ -39,17 +39,17 @@ Use `sh` instead of `shTrace` to run without printing each command to `stderr`.
 
 ```haskell
 import Shell
-import Shell.Process (execIOWith, execIOWith_)
+import Shell.Process (runShell)
 
 type App = ReaderT Config (ExceptT AppError IO)
 
 stageFiles :: FilePath -> [OsPath] -> App Text
-stageFiles repo files = do
-  execIOWith_ AppCmdErr ([cmd|git add -- {files...}|] & inDir repo)
-  execIOWith @Text AppCmdErr ([cmd|git rev-parse HEAD|] & inDir repo)
+stageFiles repo files = runShell $ withCwd repo $ withDefaultTimeout 60 $ do
+  runWith_ AppCmdErr [cmd|git add -- {files...}|]
+  runWith @Text AppCmdErr [cmd|git rev-parse HEAD|]
 ```
 
-For monads without `MonadError` (such as `RIO` or `effectful`), use `tryExecIO` or wrap a `Runner` with `ShellT`.
+Outer `MonadReader`, `MonadError`, and `MonadState` constraints pass through `ShellT` automatically, so `withCwd`, `withDefaultEnv`, `Shell.FS`, and `ask` all work without changing `App`. For monads without `MonadError` (such as `RIO`), use `tryRun` inside `runShell` or embed `ShellEnv` in your environment.
 
 ### Services and pure unit tests (import only `Shell`)
 

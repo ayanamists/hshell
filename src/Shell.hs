@@ -135,7 +135,8 @@ import Control.Monad.Catch (
  )
 import Control.Monad.Except (ExceptT (..), MonadError (..), catchError, mapExceptT, runExceptT, throwError)
 import Control.Monad.IO.Class (MonadIO (..))
-import Control.Monad.Reader (ReaderT (..), asks, local, mapReaderT)
+import Control.Monad.Reader (MonadReader (..), ReaderT (..), asks, mapReaderT)
+import Control.Monad.State.Class (MonadState (..))
 import Control.Monad.Trans.Class (MonadTrans (..))
 import Data.Aeson (FromJSON (..), Value (..))
 import Data.Aeson.Key qualified as Key
@@ -280,6 +281,15 @@ instance (MonadError e m) => MonadError e (ShellT m) where
   throwError = lift . throwError
   catchError (ShellT (ReaderT f)) handler =
     ShellT (ReaderT $ \r -> catchError (f r) (\e -> runReaderT (unShellT (handler e)) r))
+
+instance (MonadReader r m) => MonadReader r (ShellT m) where
+  ask = lift ask
+  local f (ShellT (ReaderT g)) = ShellT (ReaderT (local f . g))
+
+instance (MonadState s m) => MonadState s (ShellT m) where
+  get = lift get
+  put = lift . put
+  state = lift . state
 
 -- | Run a t'ShellT' computation with the given 'Runner'.
 runShellT :: Runner m -> ShellT m a -> m a

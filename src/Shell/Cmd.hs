@@ -76,6 +76,7 @@ module Shell.Cmd (
   lexTemplate,
 ) where
 
+import Control.Exception (Exception (..))
 import Data.Aeson (FromJSON, Value, eitherDecodeStrict')
 import Data.Bifunctor (bimap, first)
 import Data.ByteString (ByteString)
@@ -429,6 +430,9 @@ formatCmdError (CmdFailed rendered code outTxt errTxt) =
    in if Text.null detail then base else base <> ": " <> Text.take 2000 detail
 formatCmdError (CmdDecodeError rendered reason) =
   rendered <> " output decode error: " <> reason
+
+instance Exception CmdError where
+  displayException = Text.unpack . formatCmdError
 
 -- | Wrapper for decoding stdout into any 'FromJSON' type.
 newtype Json a = Json {unJson :: a}

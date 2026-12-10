@@ -9,17 +9,14 @@ module Shell.Process (
   -- * Local runner
   localProcessRunner,
 
+  -- * Running ShellT in any MonadIO
+  runShell,
+  runShellTrace,
+
   -- * Script entrypoints
   Sh,
   sh,
   shTrace,
-
-  -- * Direct IO execution
-  execIO,
-  execIO_,
-  execIOWith,
-  execIOWith_,
-  tryExecIO,
 ) where
 
 import Control.Concurrent.Async (concurrently)
@@ -43,7 +40,7 @@ import Data.Type.Coercion (coerceWith)
 import GHC.Foreign qualified as Foreign
 import GHC.IO.Encoding (getForeignEncoding)
 import Shell (Runner, ShellT, runShellT, traceToStderr)
-import Shell.Cmd (Cmd (..), CmdError (..), CmdOutput (..), FromResult (..), OsString, StdioConfig (..), osToText, renderCmd)
+import Shell.Cmd (Cmd (..), CmdError (..), CmdOutput (..), OsString, StdioConfig (..), osToText, renderCmd)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
 import System.Info qualified as Info
@@ -62,49 +59,44 @@ import System.Process (
  )
 import System.Timeout (timeout)
 
+-- | Run a t'ShellT' block locally via 'localProcessRunner' inside any 'MonadIO'
+-- monad without changing the surrounding monad stack.
+--
+-- All 'Shell.MonadShell' operations ('Shell.run', 'Shell.runWith', 'Shell.check',
+-- 'Shell.withCwd', 'Shell.withDefaultEnv', and "Shell.FS") work inside the block,
+-- while outer 'Control.Monad.Reader.MonadReader', 'MonadError', and
+-- 'Control.Monad.State.Class.MonadState' constraints pass through automatically.
+--
+-- > stageFiles :: FilePath -> [OsPath] -> App Text
+-- > stageFiles repo files = runShell $ withCwd repo $ do
+-- >   runWith_ AppCmdErr [cmd|git add -- {files...}|]
+-- >   runWith @Text AppCmdErr [cmd|git rev-parse HEAD|]
+runShell :: (MonadIO m) => ShellT m a -> m a
+runShell = runShellT (liftIO . localProcessRunner)
+
+-- | Like 'runShell', printing each command (@$ ...@) to @stderr@ via 'traceToStderr'.
+runShellTrace :: (MonadIO m) => ShellT m a -> m a
+runShellTrace = runShellT (liftIO . traceToStderr localProcessRunner)
+
 -- | Default scripting stack: short-circuits on 'CmdError' over @ShellT IO@.
 -- Because this is a type alias, all 'Shell.MonadShell', 'Shell.MonadMask',
 -- 'MonadError', and 'MonadIO' combinators work directly.
 type Sh = ExceptT CmdError (ShellT IO)
 
 -- | Run a 'Sh' script locally via 'localProcessRunner', returning @Left@ on the
--- first 'CmdError'.
+-- first 'CmdError'. Shortcut for @runShell . runExceptT@.
 --
 -- > sh $ withCwd repo $ do
 -- >   sha <- run @Text [cmd|git rev-parse --short HEAD|]
 -- >   run_ [cmd|git status --short|]
 -- >   pure sha
 sh :: Sh a -> IO (Either CmdError a)
-sh = runShellT localProcessRunner . runExceptT
+sh = runShell . runExceptT
 
 -- | Like 'sh', printing each command (@$ ...@) to @stderr@ via 'traceToStderr'.
+-- Shortcut for @runShellTrace . runExceptT@.
 shTrace :: Sh a -> IO (Either CmdError a)
-shTrace = runShellT (traceToStderr localProcessRunner) . runExceptT
-
--- | Run a command via 'localProcessRunner' in any @MonadIO@ + @MonadError CmdError@ monad.
-execIO :: forall a m. (MonadIO m, MonadError CmdError m, FromResult a) => Cmd -> m a
-execIO c = do
-  raw <- liftIO (localProcessRunner c)
-  either throwError pure (fromResult c raw)
-
--- | Run a command via 'localProcessRunner', asserting exit code 0 and discarding stdout.
-execIO_ :: (MonadIO m, MonadError CmdError m) => Cmd -> m ()
-execIO_ = execIO
-
--- | Run a command via 'localProcessRunner' in any @MonadIO@ + @MonadError e@ monad,
--- mapping 'CmdError' into @e@.
-execIOWith :: forall a e m. (MonadIO m, MonadError e m, FromResult a) => (CmdError -> e) -> Cmd -> m a
-execIOWith mapErr c = do
-  raw <- liftIO (localProcessRunner c)
-  either (throwError . mapErr) pure (fromResult c raw)
-
--- | Like 'execIOWith', asserting exit code 0 and discarding stdout.
-execIOWith_ :: (MonadIO m, MonadError e m) => (CmdError -> e) -> Cmd -> m ()
-execIOWith_ mapErr = execIOWith mapErr
-
--- | Run a command via 'localProcessRunner' in any 'MonadIO', returning @Either CmdError a@.
-tryExecIO :: forall a m. (MonadIO m, FromResult a) => Cmd -> m (Either CmdError a)
-tryExecIO c = fromResult c <$> liftIO (localProcessRunner c)
+shTrace = runShellTrace . runExceptT
 
 -- | Local 'Runner' using @System.Process@.
 --

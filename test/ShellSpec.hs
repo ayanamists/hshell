@@ -6,13 +6,13 @@
 module ShellSpec (spec) where
 
 import Control.Applicative ((<|>))
-import Control.Exception (IOException, SomeException, try)
+import Control.Exception (Exception (..), IOException, SomeException, try)
 import Control.Monad (void, when)
 import Control.Monad.Catch.Pure (runCatchT)
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Except (ExceptT, runExceptT, throwE)
-import Control.Monad.Trans.Reader (ReaderT, asks, local, runReaderT)
+import Control.Monad.Reader (ReaderT, ask, asks, local, runReaderT)
 import Control.Monad.Trans.State.Strict (State, modify', runState)
 import Data.Aeson (Value, encode, object, (.=))
 import Data.ByteString qualified as BS
@@ -32,7 +32,7 @@ import GHC.Foreign qualified as Foreign
 import GHC.IO.Encoding (getForeignEncoding)
 import Shell
 import Shell.FS qualified as FS
-import Shell.Process (execIO, execIO_, execIOWith, execIOWith_, localProcessRunner, sh, tryExecIO)
+import Shell.Process (localProcessRunner, runShell, sh)
 import System.Directory (canonicalizePath, createDirectory, doesDirectoryExist)
 import System.Environment (getExecutablePath)
 import System.FilePath ((</>))
@@ -617,25 +617,36 @@ line2'
         map snd events `shouldBe` [0, 0]
         length events `shouldBe` 2
 
-    it "supports direct MonadIO execution via Shell.Process without adding ShellT to an existing stack" $ do
-      exe <- getExecutablePath
-      let appSuccess :: ReaderT () (ExceptT Text IO) Text
-          appSuccess = do
-            execIOWith_ formatCmdError [cmd|{exe} __hshell_child__ exit 0|]
-            execIOWith @Text formatCmdError [cmd|{exe} __hshell_child__ echo direct-monadio|]
-          appFail :: ReaderT () (ExceptT Text IO) ()
-          appFail = execIOWith_ formatCmdError [cmd|{exe} __hshell_child__ exit 1|]
-          directCmdErr :: ExceptT CmdError IO Text
-          directCmdErr = do
-            execIO_ [cmd|{exe} __hshell_child__ exit 0|]
-            execIO @Text [cmd|{exe} __hshell_child__ echo direct-cmderr|]
-      runExceptT (runReaderT appSuccess ()) `shouldReturn` Right "direct-monadio"
-      failed <- runExceptT (runReaderT appFail ())
-      failed `shouldSatisfy` isLeft
-      runExceptT directCmdErr `shouldReturn` Right "direct-cmderr"
-      tryExecIO @Text [cmd|{exe} __hshell_child__ echo ok|] `shouldReturn` Right "ok"
-      tryFail <- tryExecIO @() [cmd|{exe} __hshell_child__ exit 1|]
-      tryFail `shouldSatisfy` isLeft
+    it "supports running ShellT inside existing MonadIO stacks via runShell with MonadReader/MonadError passthrough" $
+      withSystemTempDirectory "shell-runshell-" $ \root -> do
+        exe <- getExecutablePath
+        canonRoot <- canonicalizePath root
+        let appSuccess :: ReaderT Text (ExceptT Text IO) Text
+            appSuccess = runShell $ withCwd canonRoot $ withDefaultTimeout 15 $ do
+              tag <- ask
+              runWith_ formatCmdError [cmd|{exe} __hshell_child__ exit 0|]
+              out <- runWith @Text formatCmdError [cmd|{exe} __hshell_child__ echo {tag}|]
+              cwdOut <- runWith @Text formatCmdError [cmd|{exe} __hshell_child__ pwd|]
+              pure (out <> "|" <> cwdOut)
+            appFail :: ReaderT Text (ExceptT Text IO) ()
+            appFail = runShell (runWith_ formatCmdError [cmd|{exe} __hshell_child__ exit 1|])
+            directCmdErr :: ExceptT CmdError IO Text
+            directCmdErr = runShell $ do
+              run_ [cmd|{exe} __hshell_child__ exit 0|]
+              run @Text [cmd|{exe} __hshell_child__ echo direct-cmderr|]
+        runExceptT (runReaderT appSuccess "from-reader")
+          `shouldReturn` Right ("from-reader|" <> Text.pack canonRoot)
+        failed <- runExceptT (runReaderT appFail "x")
+        failed `shouldSatisfy` isLeft
+        runExceptT directCmdErr `shouldReturn` Right "direct-cmderr"
+        runShell (tryRun @Text [cmd|{exe} __hshell_child__ echo ok|]) `shouldReturn` Right "ok"
+        tryFail <- runShell (tryRun @() [cmd|{exe} __hshell_child__ exit 1|])
+        tryFail `shouldSatisfy` isLeft
+        -- CmdError and FsError implement Exception with formatted displayException
+        let sampleCmdErr = CmdSpawnError "tool" "not found"
+            sampleFsErr = FS.FsError "readBytes" (osFromText "missing.txt") "no such file"
+        displayException sampleCmdErr `shouldBe` Text.unpack (formatCmdError sampleCmdErr)
+        displayException sampleFsErr `shouldBe` Text.unpack (FS.formatFsError sampleFsErr)
 
     it "preserves lexical precedence (per-command > inner scope > outer scope) across sh and custom mySh" $
       withSystemTempDirectory "shell-scope-" $ \root -> do

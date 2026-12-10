@@ -49,7 +49,7 @@ module Shell.FS (
   removePathOs,
 ) where
 
-import Control.Exception (IOException, SomeException, throwIO, try)
+import Control.Exception (Exception (..), IOException, SomeException, throwIO, try)
 import Control.Monad (void)
 import Control.Monad.Catch (MonadMask, bracket)
 import Control.Monad.Except (ExceptT, MonadError (..), runExceptT)
@@ -84,6 +84,9 @@ data FsError = FsError
 formatFsError :: FsError -> Text
 formatFsError err =
   fsOp err <> " " <> osToTextLossy (fsPath err) <> ": " <> fsDetail err
+
+instance Exception FsError where
+  displayException = Text.unpack . formatFsError
 
 -- | Lift a "Shell.FS" action into any @MonadError e@ stack by mapping t'FsError'.
 fsWith :: (MonadError e m) => (FsError -> e) -> ExceptT FsError m a -> m a

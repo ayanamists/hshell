@@ -52,7 +52,7 @@ module Shell.Tutorial (
 -- Imported so Haddock links identifiers referenced in the prose.
 import Control.Monad.Except (ExceptT, MonadError)
 import Control.Monad.IO.Class (MonadIO)
-import Control.Monad.Reader (ReaderT)
+import Control.Monad.Reader (ReaderT, ask)
 import Data.Aeson (FromJSON, Value)
 import Data.ByteString (ByteString)
 import Data.List.NonEmpty (NonEmpty)
@@ -62,14 +62,11 @@ import Shell.Cmd qualified as Cmd
 import Shell.FS qualified
 import Shell.Process (
   Sh,
-  execIO,
-  execIOWith,
-  execIOWith_,
-  execIO_,
   localProcessRunner,
+  runShell,
+  runShellTrace,
   sh,
   shTrace,
-  tryExecIO,
  )
 
 -- $overview
@@ -105,10 +102,10 @@ import Shell.Process (
 --   'withDefaultTimeout', 'withSecretScope').
 -- * "Shell.FS" provides filesystem operations that follow 'withCwd' instead of
 --   the process-global working directory.
--- * "Shell.Process" provides local OS execution ('localProcessRunner', 'sh',
---   'shTrace', and the 'execIO' family). Keeping it in a separate module lets
---   application code import only "Shell" so tests and middlewares can intercept
---   every command.
+-- * "Shell.Process" provides local OS execution ('localProcessRunner',
+--   'runShell', 'runShellTrace', 'sh', and 'shTrace'). Keeping it in a separate
+--   module lets application code import only "Shell" so tests and middlewares
+--   can intercept every command.
 
 -- $first-command
 --
@@ -357,7 +354,7 @@ import Shell.Process (
 --
 -- Because 'inheritStdin', 'inheritStdout', 'inheritStderr', 'inheritOutput',
 -- and 'inheritStdio' are plain @Cmd -> Cmd@ modifiers, they compose with
--- 'runWith_', 'tryRun', and 'execIOWith_' as well.
+-- 'runWith_', 'tryRun', and 'check' as well.
 
 -- $scoping-and-fs
 --
@@ -467,25 +464,31 @@ import Shell.Process (
 --
 -- === 2. Existing @MonadIO@ applications (no stack changes)
 --
--- In an existing @ReaderT Config (ExceptT AppError IO)@ stack, call
--- 'execIOWith' \/ 'execIOWith_' from "Shell.Process" to map 'CmdError' into
--- your domain error type:
+-- In an existing @ReaderT Config (ExceptT AppError IO)@ stack, wrap a block
+-- with 'runShell' (or 'runShellTrace') from "Shell.Process". Outer
+-- @MonadReader@, @MonadError@, and @MonadState@ constraints pass through
+-- t'ShellT' automatically, so 'withCwd', 'withDefaultTimeout', "Shell.FS",
+-- 'runWith', and 'ask' all work without changing @App@:
 --
+-- > import Control.Monad.Reader (ask)
 -- > import Data.Text (Text)
 -- > import Shell
--- > import Shell.Process (execIOWith, execIOWith_)
+-- > import Shell.Process (runShell)
 -- >
 -- > data AppError = AppCmdErr CmdError
 -- > type App = ReaderT Config (ExceptT AppError IO)
 -- >
 -- > stageFiles :: FilePath -> [OsPath] -> App Text
--- > stageFiles repo files = do
--- >   execIOWith_ AppCmdErr ([cmd|git add -- {files...}|] & inDir repo)
--- >   execIOWith @Text AppCmdErr ([cmd|git rev-parse HEAD|] & inDir repo)
+-- > stageFiles repo files = runShell $ withCwd repo $ withDefaultTimeout 60 $ do
+-- >   cfg <- ask
+-- >   runWith_ AppCmdErr [cmd|git add -- {files...}|]
+-- >   runWith @Text AppCmdErr [cmd|git rev-parse HEAD|]
 --
--- If your monad does not implement @MonadError@ (for example @RIO@ or
--- @effectful@), use 'tryExecIO', which requires only @MonadIO@ and returns
--- @m (Either CmdError a)@.
+-- In monads without @MonadError@ (such as @RIO@), use 'tryRun' \/ 'tryCheck'
+-- inside 'runShell', or run a local 'ExceptT' block and throw the 'CmdError'
+-- exception at the boundary (both 'CmdError' and 'Shell.FS.FsError' implement
+-- @Exception@). For full @MonadUnliftIO@ or dependency-injected tests in @RIO@,
+-- embed t'ShellEnv' in your @AppEnv@ and implement 'MonadShell' directly.
 --
 -- === 3. Middleware-driven and unit-testable services
 --
