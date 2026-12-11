@@ -3,15 +3,17 @@ name: hshell
 version: 0.1.0.0
 synopsis: mtl-style, xshell-inspired subprocess & scripting library for Haskell
 description:
-  An @xshell@-inspired subprocess and scripting library with an @mtl@-style
-  interface (@MonadShell@, @ShellT@, classy @AsCmdError@\/@AsFsError@) built on
-  a pure @Cmd@\/@Runner@ core: compile-time @[cmd|...|]@ QuasiQuoter,
-  platform-native @OsString@\/@OsPath@ representation, composable WAI-style
-  middlewares, lexically scoped virtual working directories and environment
-  defaults, virtual-cwd-aware filesystem helpers ("Shell.FS"), and
-  return-type-polymorphic output decoding (@FromResult@). Ready for standalone
-  scripts (@sh@\/@shRun@), @mtl@ apps, @RIO@, and effect systems (@effectful@,
-  @eff@).
+  An xshell-inspired subprocess and scripting library for Haskell (GHC 9.10+),
+  built around an mtl-style interface on top of a pure command and runner core.
+  .
+  Commands are constructed at compile time with the @[cmd|...|]@ QuasiQuoter
+  and launched directly without a shell, with lexically scoped working
+  directories and defaults, virtual-cwd-aware filesystem helpers ("Shell.FS"),
+  composable execution middlewares, return-type-driven output decoding, and
+  explicit typed errors. Works for standalone scripts, mtl applications, RIO,
+  effect systems (effectful, eff), and pure unit tests.
+  .
+  See "Shell.Tutorial" for a walkthrough and worked examples.
 license: BSD-3-Clause
 license-file: LICENSE
 author: ayanamists
