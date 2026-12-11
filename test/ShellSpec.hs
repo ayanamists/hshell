@@ -1,3 +1,4 @@
+{-# LANGUAGE CPP #-}
 {-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
 {-# LANGUAGE OverloadedStrings #-}
@@ -30,11 +31,12 @@ import Data.Word (Word8)
 import GHC.Foreign qualified as Foreign
 import GHC.IO.Encoding (getForeignEncoding)
 import Shell
+import Shell.Cmd (LexError (..), TemplatePart (..), TemplateToken (..), lexTemplate)
 import Shell.FS qualified as FS
 import Shell.Process (ShellError (..), formatShellError, localProcessRunner, runShell, sh, shRun)
 import System.Directory (canonicalizePath, createDirectory, doesDirectoryExist)
 import System.Environment (getExecutablePath)
-import System.FilePath ((</>))
+import System.FilePath (isAbsolute, (</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Info qualified as Info
 import System.OsString.Internal.Types (
@@ -42,6 +44,10 @@ import System.OsString.Internal.Types (
   WindowsString (..),
   coercionToPlatformTypes,
  )
+#ifndef mingw32_HOST_OS
+import Data.Bits qualified as Bits
+import System.Posix.Files (fileMode, getFileStatus)
+#endif
 import Test.Hspec
 import Test.Hspec.QuickCheck (prop)
 import Test.QuickCheck
@@ -218,6 +224,10 @@ line2'
       lexTemplate "echo {   }" `shouldBe` Left EmptyInterpolation
       lexTemplate "echo {123bad}" `shouldBe` Left (InvalidIdentifier "123bad")
       lexTemplate "echo {BadUpper}" `shouldBe` Left (InvalidIdentifier "BadUpper")
+      lexTemplate "echo {x.}" `shouldBe` Left (InvalidIdentifier "x.")
+      lexTemplate "echo {_}" `shouldBe` Left (InvalidIdentifier "_")
+      lexTemplate "echo {let}" `shouldBe` Left (InvalidIdentifier "let")
+      lexTemplate "echo {where}" `shouldBe` Left (InvalidIdentifier "where")
       lexTemplate "echo {...}" `shouldBe` Left EmptyInterpolation
       lexTemplate "echo {123...}" `shouldBe` Left (InvalidIdentifier "123")
       lexTemplate "echo '{xs...}'" `shouldBe` Left (SpreadInCompoundToken "xs")
@@ -767,11 +777,17 @@ line2'
                 rel1 = osFromText "packages"
                 rel2 = osFromText "app"
                 absDrive = osFromText "D:\\other"
+                rooted = osFromText "\\logs"
+                driveRel = osFromText "D:logs"
+                bareDrive = osFromText "D:"
                 absUnc = osFromText "\\\\server\\share"
                 invalidWin = mkInvalidPlatformOs
              in combineOsPath base (combineOsPath rel1 rel2) === combineOsPath (combineOsPath base rel1) rel2
                   .&&. combineOsPath base rel1 === combineOsPath baseSlash rel1
                   .&&. combineOsPath base absDrive === absDrive
+                  .&&. combineOsPath base rooted === osFromText "C:\\logs"
+                  .&&. combineOsPath base driveRel === driveRel
+                  .&&. combineOsPath bareDrive rel1 === osFromText "D:packages"
                   .&&. combineOsPath base absUnc === absUnc
                   .&&. combineOsPath base (osFromText "") === base
                   .&&. combineOsPath (osFromText "") rel1 === rel1
@@ -782,13 +798,16 @@ line2'
                 rel1 = osFromText "packages"
                 rel2 = osFromText "app"
                 absOverride = osFromText "/tmp/other"
-                nonUtf8Seg = osFromRawBytes (BS.filter (/= 0x2f) rawSeg)
+                cleanSeg =
+                  let stripped = BS.filter (/= 0x2f) rawSeg
+                   in if BS.null stripped then BS.pack [0x61] else stripped
+                nonUtf8Seg = osFromRawBytes cleanSeg
              in combineOsPath base (combineOsPath rel1 rel2) === combineOsPath (combineOsPath base rel1) rel2
                   .&&. combineOsPath base rel1 === combineOsPath baseSlash rel1
                   .&&. combineOsPath base absOverride === absOverride
                   .&&. combineOsPath base (osFromText "") === base
                   .&&. combineOsPath (osFromText "") rel1 === rel1
-                  .&&. combineOsPath base nonUtf8Seg === osFromRawBytes ("/abs/repo/" <> BS.filter (/= 0x2f) rawSeg)
+                  .&&. combineOsPath base nonUtf8Seg === osFromRawBytes ("/abs/repo/" <> cleanSeg)
 
     it "resolves nested relative withCwd and relative inDir against enclosing withCwd scopes" $
       withSystemTempDirectory "shell-relcwd-" $ \root -> do
@@ -1080,6 +1099,120 @@ line2'
             Left err ->
               when (Info.os == "linux") $
                 expectationFailure ("python3 helper failed on Linux: " <> show err)
+
+  describe "Safety, resource-cleanup & edge-case regressions" $ do
+    it "drains excess output without deadlocking when exceeding withMaxBytes and truncates to prefix" $ do
+      exe <- getExecutablePath
+      let bigPayload = BS.replicate (256 * 1024) 0x78 -- 256 KiB of 'x'
+      res <-
+        sh $
+          run @CmdOutput
+            ([cmd|{exe} __hshell_child__ cat|] & withStdin bigPayload & withMaxBytes 8 & withTimeout 10)
+      res `shouldBe` Right (CmdOutput 0 "xxxxxxxx" BS.empty)
+      resZero <-
+        sh $
+          run @CmdOutput
+            ([cmd|{exe} __hshell_child__ cat|] & withStdin bigPayload & withMaxBytes 0 & withTimeout 10)
+      resZero `shouldBe` Right (CmdOutput 0 BS.empty BS.empty)
+
+    it "redacts arguments in CmdDecodeError under withSecretScope" $ do
+      let secretTok = "SUPER_SECRET_TOKEN_42" :: Text
+          (resUtf8, _) =
+            runPureShell (\_ -> Right (CmdOutput 0 (BS.pack [0xff, 0xfe]) BS.empty)) $
+              withSecretScope (tryRun @Text [cmd|tool --token {secretTok}|])
+          (resJson, _) =
+            runPureShell (\_ -> Right (CmdOutput 0 "not-json" BS.empty)) $
+              withSecretScope (tryRun @Value [cmd|tool --token {secretTok}|])
+      case resUtf8 of
+        Left (CmdDecodeError rendered _) -> do
+          rendered `shouldNotSatisfy` Text.isInfixOf secretTok
+          rendered `shouldSatisfy` Text.isInfixOf "<redacted>"
+        other -> expectationFailure ("expected redacted CmdDecodeError for UTF-8, got: " <> show other)
+      case resJson of
+        Left (CmdDecodeError rendered _) -> do
+          rendered `shouldNotSatisfy` Text.isInfixOf secretTok
+          rendered `shouldSatisfy` Text.isInfixOf "<redacted>"
+        other -> expectationFailure ("expected redacted CmdDecodeError for JSON, got: " <> show other)
+
+    it "enforces non-zero exit status in FromResult even for custom runners returning raw CmdOutput" $ do
+      let (resUnit, _) = runPureShell (\_ -> Right (CmdOutput 1 "out" "err")) (tryRun @() [cmd|tool|])
+          (resText, _) = runPureShell (\_ -> Right (CmdOutput 1 "out" "err")) (tryRun @Text [cmd|tool|])
+          (resIgnored, _) =
+            runPureShell (\_ -> Right (CmdOutput 1 "out" "err")) $
+              tryRun @CmdOutput ([cmd|tool|] & ignoreStatus)
+      case resUnit of
+        Left (CmdFailed _ 1 "out" "err") -> pure ()
+        other -> expectationFailure ("expected CmdFailed for (), got: " <> show other)
+      case resText of
+        Left (CmdFailed _ 1 "out" "err") -> pure ()
+        other -> expectationFailure ("expected CmdFailed for Text, got: " <> show other)
+      resIgnored `shouldBe` Right (CmdOutput 1 "out" "err")
+
+    it "rejects empty path in Shell.FS destructive operations instead of deleting active withCwd" $
+      withSystemTempDirectory "hshell-empty-rm-" $ \repo -> do
+        res <- sh $ withCwd repo $ do
+          FS.writeText "sentinel.txt" "keep-me"
+          rmRes <- FS.tryFs (FS.removePath "")
+          existsEmpty <- FS.pathExists ""
+          sentinel <- FS.readText "sentinel.txt"
+          pure (rmRes, existsEmpty, sentinel)
+        case res of
+          Right (Left err, existsEmpty, sentinel) -> do
+            FS.fsOp err `shouldBe` "removePath"
+            existsEmpty `shouldBe` False
+            sentinel `shouldBe` "keep-me"
+          other -> expectationFailure ("unexpected empty removePath result: " <> show other)
+
+    it "validates withTempDir prefix, returns absolute path, and sets private 0700 mode on POSIX" $ do
+      badSep <- try @IOException (sh $ FS.withTempDir "../escape-" (\_ -> pure ()))
+      badSep `shouldSatisfy` isLeft
+      badAbs <- try @IOException (sh $ FS.withTempDir "/tmp/escape-" (\_ -> pure ()))
+      badAbs `shouldSatisfy` isLeft
+      res <- sh $ FS.withTempDir "hshell-priv-" $ \dir -> do
+        liftIO $ isAbsolute dir `shouldBe` True
+#ifndef mingw32_HOST_OS
+        st <- liftIO (getFileStatus dir)
+        liftIO $ (fileMode st Bits..&. 0o777) `shouldBe` 0o700
+#endif
+        pure ()
+      res `shouldBe` Right ()
+
+    it "rejects empty and '='-containing environment variable keys" $ do
+      exe <- getExecutablePath
+      resEq <- shRun @Text ([cmd|{exe} __hshell_child__ env K|] & withEnv "K=x" "y")
+      case resEq of
+        Left (CmdSpawnError _ detail) -> detail `shouldSatisfy` Text.isInfixOf "'='"
+        other -> expectationFailure ("expected CmdSpawnError for '=' in env key, got: " <> show other)
+      resEmpty <- shRun @Text ([cmd|{exe} __hshell_child__ env K|] & withEnv "" "y")
+      case resEmpty of
+        Left (CmdSpawnError _ detail) -> detail `shouldSatisfy` Text.isInfixOf "empty"
+        other -> expectationFailure ("expected CmdSpawnError for empty env key, got: " <> show other)
+
+    it "handles edge-case timeouts (<= 0 fails immediately, maxBound does not overflow)" $ do
+      exe <- getExecutablePath
+      resZero <- shRun @() ([cmd|{exe} __hshell_child__ exit 0|] & withTimeout 0)
+      case resZero of
+        Left (CmdTimeout _ 0) -> pure ()
+        other -> expectationFailure ("expected immediate CmdTimeout 0, got: " <> show other)
+      resMax <- shRun @Text ([cmd|{exe} __hshell_child__ echo ok|] & withTimeout maxBound)
+      resMax `shouldBe` Right "ok"
+
+    it "preserves sole empty record in byte list decoders and attributes Shell.FS errors accurately" $
+      withSystemTempDirectory "hshell-fs-diag-" $ \root -> do
+        let c = mkCmd "tool" []
+        fromResult @[OsPath] c (Right (CmdOutput 0 "\n" "")) `shouldBe` Right [osFromText ""]
+        fromResult @[Text] c (Right (CmdOutput 0 "\n" "")) `shouldBe` Right [""]
+        fromResult @(NullSeparated [OsPath]) c (Right (CmdOutput 0 "\0" "")) `shouldBe` Right (NullSeparated [osFromText ""])
+        res <- sh $ withCwd root $ do
+          cpErr <- FS.tryFs (FS.copyFile "missing-src.txt" "dst/out.txt")
+          dstDirCreated <- FS.dirExists "dst"
+          pure (cpErr, dstDirCreated)
+        case res of
+          Right (Left err, dstDirCreated) -> do
+            FS.fsOp err `shouldBe` "copyFile"
+            osToTextLossy (FS.fsPath err) `shouldSatisfy` Text.isSuffixOf "missing-src.txt"
+            dstDirCreated `shouldBe` False
+          other -> expectationFailure ("unexpected copyFile missing-src result: " <> show other)
 
 data CustomAppErr
   = CustomCmdErr CmdError

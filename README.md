@@ -1,16 +1,16 @@
 # hshell
 
-An `xshell`-inspired subprocess and scripting library for Haskell, extracted from an internal CI-like automation platform.
+An `xshell`-inspired subprocess and scripting library for Haskell (GHC 9.10+), extracted from an internal CI-like automation platform.
 
-It provides an `mtl`-style interface (`MonadShell`, `ShellT`, classy `AsCmdError`/`AsFsError`) built on a pure `Cmd`/`Runner` core—ready for standalone scripts (`sh`/`shRun`), `mtl` apps, `RIO`, and effect systems (`effectful`, `eff`). Commands are built as pure `Cmd` values with a compile-time `[cmd|...|]` QuasiQuoter and executed directly via `execve` without `/bin/sh -c`. See [`Shell.Tutorial`](src/Shell/Tutorial.hs) for a walkthrough, effect-system integration, and worked examples.
+Commands are pure `Cmd` values built with a compile-time `[cmd|...|]` QuasiQuoter, driven by an `mtl`-style `MonadShell` interface. See [`Shell.Tutorial`](src/Shell/Tutorial.hs) for a walkthrough, `RIO` / `effectful` / `eff` integration, and worked examples.
 
 ## Overview
 
-- `[cmd|...|]` tokenizes templates at compile time, splices single values with `{var}` (`ToArg`), spreads `[a]` / `Maybe a` / `NonEmpty a` with `{var...}` (`ToArgs`), and escapes literal braces with `{{` and `}}`.
-- Outputs are decoded by return type (`FromResult`: `()`, `Text`, `[Text]`, `ByteString`, `OsPath`, `NullSeparated [OsPath]`, `Value`, `Json a`). Non-zero exit codes fail with `CmdError` unless you use `check`, `runMaybe`, or `ignoreStatus`.
-- `withCwd`, `withDefaultEnv`, `withDefaultTimeout`, and `withSecretScope` scope defaults lexically without calling `setCurrentDirectory` (`per-command > inner scope > outer scope`).
-- `Shell.FS` provides filesystem operations (`readText`, `writeText`, `readBytes`, `writeBytes`, `listDir`, `createDir`, `copyFile`, `removePath`, `withTempDir`, and existence checks) that follow `withCwd` and integrate via `AsFsError`.
-- `Shell.Process` isolates local execution (`localProcessRunner`, `runShell` / `runShellTrace`, `Sh` / `ShellError` / `sh` / `shTrace`, one-shot `shRun`, concurrent stdin/stdout/stderr piping, process-group timeouts, and live/interactive `StdioConfig` via `runLive` / `runInteractive`). Core modules can import only `Shell` so middlewares and pure `State` test runners intercept every command.
+- Commands are pure values launched directly via `System.Process.proc` (no `/bin/sh -c`), with explicit `{x}` vs. `{xs...}` interpolation.
+- Execution is decoupled from construction: core code imports `Shell`, while local OS execution lives in `Shell.Process`, making middlewares, custom runners, and pure `State [Cmd]` tests straightforward.
+- Working directories and defaults (`withCwd`, `withDefaultEnv`, `withDefaultTimeout`, `withSecretScope`) are lexically scoped without mutating process cwd; `Shell.FS` follows `withCwd`.
+- Output decoding is driven by return type (`FromResult`: `Text`, `OsPath`, JSON, etc.) with bounded in-memory capture (default 16 MiB, truncated on overflow) or live terminal inheritance (`runLive` / `runInteractive`), rather than constant-space streaming.
+- Errors are explicit and composable via `AsCmdError` / `AsFsError` (`ShellError` in `sh` / `shTrace`, or your own `AppError`).
 
 ## Usage
 

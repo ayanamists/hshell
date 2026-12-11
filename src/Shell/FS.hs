@@ -1,3 +1,4 @@
+{-# LANGUAGE CPP #-}
 {-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE OverloadedStrings #-}
 
@@ -6,7 +7,7 @@
 -- Relative paths resolve against 'Shell.currentCwd' instead of the process-global
 -- working directory; absolute paths stay unchanged. Fallible operations report
 -- errors via 'AsFsError' (so they work directly inside "Shell.Process"'s
--- 'Shell.Process.Sh' stack as well as any custom error type implementing
+-- t'Shell.Process.Sh' stack as well as any custom error type implementing
 -- 'AsFsError'), or can be handled locally with 'tryFs' or mapped explicitly
 -- with 'fsWith'.
 module Shell.FS (
@@ -52,8 +53,16 @@ module Shell.FS (
   removePathOs,
 ) where
 
-import Control.Exception (Exception (..), IOException, SomeException, throwIO, try)
-import Control.Monad (void)
+import Control.Exception (
+  Exception (..),
+  IOException,
+  SomeAsyncException,
+  SomeException,
+  catch,
+  throwIO,
+  try,
+ )
+import Control.Monad (unless, void, when)
 import Control.Monad.Catch (MonadMask, bracket)
 import Control.Monad.Except (ExceptT, MonadError (..), runExceptT)
 import Control.Monad.IO.Class (MonadIO (..))
@@ -73,7 +82,10 @@ import System.Directory qualified as Dir
 import System.FilePath (takeDirectory, (</>))
 import System.IO.Error (isAlreadyExistsError)
 import System.OsPath qualified as OsPath
-import System.OsString.Internal.Types (PosixString (..), coercionToPlatformTypes)
+import System.OsString.Internal.Types (PosixString (..), WindowsString (..), coercionToPlatformTypes)
+#ifndef mingw32_HOST_OS
+import System.Posix.Directory qualified as PosixDir
+#endif
 
 -- | Filesystem error carrying the operation name, resolved path, and detail message.
 data FsError = FsError
@@ -83,7 +95,7 @@ data FsError = FsError
   }
   deriving stock (Eq, Show)
 
--- | Format a t'FsError' into a single-line message.
+-- | Format a t'FsError' into a human-readable diagnostic message.
 formatFsError :: FsError -> Text
 formatFsError err =
   fsOp err <> " " <> osToTextLossy (fsPath err) <> ": " <> fsDetail err
@@ -93,7 +105,7 @@ instance Exception FsError where
 
 -- | Error types that can embed an t'FsError'.
 --
--- Implemented by t'FsError' itself and by "Shell.Process"'s 'Shell.Process.ShellError'.
+-- Implemented by t'FsError' itself and by "Shell.Process"'s t'Shell.Process.ShellError'.
 -- Implement this class for your application error type to call "Shell.FS" operations
 -- directly without 'fsWith'.
 class AsFsError e where
@@ -123,8 +135,11 @@ resolvePathOs p = do
   mBase <- currentCwd
   pure (maybe p (`combineOsPath` p) mBase)
 
--- | Create a temporary directory under the system temp directory and remove it recursively
--- when the block exits (via normal return, 'ExceptT' failure, or async exception).
+-- | Create a private temporary directory under the system temp directory and remove it
+-- recursively when the block exits (via normal return, 'ExceptT' failure, or async exception).
+--
+-- The returned path is always absolute. On POSIX, the directory is created with mode @0700@.
+-- @prefix@ must be a single filename fragment (no path separators, @NUL@, or @.@\/@..@).
 withTempDir :: (MonadIO m, MonadMask m) => String -> (FilePath -> m a) -> m a
 withTempDir prefix =
   bracket
@@ -138,13 +153,25 @@ withTempDirOs prefix use =
 
 createUniqueTempDir :: String -> IO FilePath
 createUniqueTempDir prefix = do
-  base <- Dir.getTemporaryDirectory
+  when (invalidPrefix prefix) $
+    ioError (userError ("withTempDir: prefix must be a single filename fragment without path separators: " <> show prefix))
+  base <- Dir.getTemporaryDirectory >>= Dir.makeAbsolute
   seed <- getMonotonicTimeNSec
   go base seed (0 :: Int)
  where
+  invalidPrefix p =
+    p == "."
+      || p == ".."
+      || any (\ch -> ch == '/' || ch == '\\' || ch == '\0') p
+  createPrivateDir path =
+#ifdef mingw32_HOST_OS
+    Dir.createDirectory path
+#else
+    PosixDir.createDirectory path 0o700
+#endif
   go base seed attempt = do
     let candidate = base </> (prefix <> show seed <> "-" <> show attempt)
-    res <- try @IOException (Dir.createDirectory candidate)
+    res <- try @IOException (createPrivateDir candidate)
     case res of
       Right () -> pure candidate
       Left err
@@ -153,33 +180,38 @@ createUniqueTempDir prefix = do
         | otherwise ->
             throwIO err
 
--- | Return 'True' if a file, directory, or symlink exists at the resolved path.
+-- | Return 'True' if a file or directory exists at the resolved path (following symlinks,
+-- via @System.Directory.doesPathExist@). Returns 'False' for an empty path or dangling symlink.
 pathExists :: (MonadShell m, MonadIO m) => FilePath -> m Bool
 pathExists = pathExistsOs . osFromText . Text.pack
 
 -- | Like 'pathExists', taking an 'OsPath'.
 pathExistsOs :: (MonadShell m, MonadIO m) => OsPath -> m Bool
-pathExistsOs raw = do
-  p <- resolvePathOs raw
-  liftIO $ do
-    eFp <- osPathToFilePathIO p
-    case eFp of
-      Left _ -> pure False
-      Right fp -> either (const False) id <$> try @IOException (Dir.doesPathExist fp)
+pathExistsOs raw
+  | isEmptyOsPath raw = pure False
+  | otherwise = do
+      p <- resolvePathOs raw
+      liftIO $ do
+        eFp <- osPathToFilePathIO p
+        case eFp of
+          Left _ -> pure False
+          Right fp -> either (const False) id <$> try @IOException (Dir.doesPathExist fp)
 
--- | Return 'True' if a regular file exists at the resolved path.
+-- | Return 'True' if a non-directory file exists at the resolved path (via @System.Directory.doesFileExist@).
 fileExists :: (MonadShell m, MonadIO m) => FilePath -> m Bool
 fileExists = fileExistsOs . osFromText . Text.pack
 
 -- | Like 'fileExists', taking an 'OsPath'.
 fileExistsOs :: (MonadShell m, MonadIO m) => OsPath -> m Bool
-fileExistsOs raw = do
-  p <- resolvePathOs raw
-  liftIO $ do
-    eFp <- osPathToFilePathIO p
-    case eFp of
-      Left _ -> pure False
-      Right fp -> either (const False) id <$> try @IOException (Dir.doesFileExist fp)
+fileExistsOs raw
+  | isEmptyOsPath raw = pure False
+  | otherwise = do
+      p <- resolvePathOs raw
+      liftIO $ do
+        eFp <- osPathToFilePathIO p
+        case eFp of
+          Left _ -> pure False
+          Right fp -> either (const False) id <$> try @IOException (Dir.doesFileExist fp)
 
 -- | Return 'True' if a directory exists at the resolved path.
 dirExists :: (MonadShell m, MonadIO m) => FilePath -> m Bool
@@ -187,13 +219,15 @@ dirExists = dirExistsOs . osFromText . Text.pack
 
 -- | Like 'dirExists', taking an 'OsPath'.
 dirExistsOs :: (MonadShell m, MonadIO m) => OsPath -> m Bool
-dirExistsOs raw = do
-  p <- resolvePathOs raw
-  liftIO $ do
-    eFp <- osPathToFilePathIO p
-    case eFp of
-      Left _ -> pure False
-      Right fp -> either (const False) id <$> try @IOException (Dir.doesDirectoryExist fp)
+dirExistsOs raw
+  | isEmptyOsPath raw = pure False
+  | otherwise = do
+      p <- resolvePathOs raw
+      liftIO $ do
+        eFp <- osPathToFilePathIO p
+        case eFp of
+          Left _ -> pure False
+          Right fp -> either (const False) id <$> try @IOException (Dir.doesDirectoryExist fp)
 
 -- | Read raw bytes from a file resolved against 'Shell.withCwd'.
 readBytes :: (MonadShell m, MonadIO m, MonadError e m, AsFsError e) => FilePath -> m ByteString
@@ -236,9 +270,13 @@ writeText = writeTextOs . osFromText . Text.pack
 
 -- | Like 'writeText', taking an 'OsPath'.
 writeTextOs :: (MonadShell m, MonadIO m, MonadError e m, AsFsError e) => OsPath -> Text -> m ()
-writeTextOs raw txt = writeBytesOs raw (Text.encodeUtf8 txt)
+writeTextOs raw txt = do
+  (p, fp) <- resolveForIO "writeText" raw
+  runFsIO "writeText" p $ do
+    Dir.createDirectoryIfMissing True (takeDirectory fp)
+    BS.writeFile fp (Text.encodeUtf8 txt)
 
--- | List direct entries of a directory (sorted), resolved against 'Shell.withCwd'.
+-- | List direct entry names (relative to the listed directory, sorted), resolved against 'Shell.withCwd'.
 listDir :: (MonadShell m, MonadIO m, MonadError e m, AsFsError e) => FilePath -> m [OsPath]
 listDir = listDirOs . osFromText . Text.pack
 
@@ -268,14 +306,17 @@ copyFile src dst = copyFileOs (osFromText (Text.pack src)) (osFromText (Text.pac
 -- | Like 'copyFile', taking 'OsPath' arguments.
 copyFileOs :: (MonadShell m, MonadIO m, MonadError e m, AsFsError e) => OsPath -> OsPath -> m ()
 copyFileOs rawSrc rawDst = do
-  (_, srcFp) <- resolveForIO "copyFile" rawSrc
+  (srcP, srcFp) <- resolveForIO "copyFile" rawSrc
   (dstP, dstFp) <- resolveForIO "copyFile" rawDst
+  srcExists <- liftIO (either (const False) id <$> try @IOException (Dir.doesPathExist srcFp))
+  unless srcExists $
+    throwError (fromFsError (FsError "copyFile" srcP "source path does not exist"))
   runFsIO "copyFile" dstP $ do
     Dir.createDirectoryIfMissing True (takeDirectory dstFp)
     Dir.copyFile srcFp dstFp
 
 -- | Recursively remove a file, symlink, or directory resolved against 'Shell.withCwd'.
--- Succeeds without error if the path does not exist.
+-- Succeeds without error if the path does not exist. Rejects an empty path with t'FsError'.
 removePath :: (MonadShell m, MonadIO m, MonadError e m, AsFsError e) => FilePath -> m ()
 removePath = removePathOs . osFromText . Text.pack
 
@@ -285,15 +326,30 @@ removePathOs raw = do
   (p, fp) <- resolveForIO "removePath" raw
   runFsIO "removePath" p (Dir.removePathForcibly fp)
 
+isEmptyOsPath :: OsPath -> Bool
+isEmptyOsPath p = case coercionToPlatformTypes of
+  Right (_, co) -> SBS.null (getPosixString (coerceWith co p))
+  Left (_, co) -> SBS.null (getWindowsString (coerceWith co p))
+
+trySync :: IO a -> IO (Either SomeException a)
+trySync action =
+  (Right <$> action) `catch` \e ->
+    case fromException e of
+      Just (_ :: SomeAsyncException) -> throwIO e
+      Nothing -> pure (Left e)
+
 resolveForIO :: (MonadShell m, MonadIO m, MonadError e m, AsFsError e) => Text -> OsPath -> m (OsPath, FilePath)
-resolveForIO op raw = do
-  p <- resolvePathOs raw
-  eFp <- liftIO (osPathToFilePathIO p)
-  case eFp of
-    Left err ->
-      throwError (fromFsError (FsError op p ("cannot encode OsPath losslessly for System.Directory: " <> err)))
-    Right fp ->
-      pure (p, fp)
+resolveForIO op raw
+  | isEmptyOsPath raw =
+      throwError (fromFsError (FsError op raw "empty path"))
+  | otherwise = do
+      p <- resolvePathOs raw
+      eFp <- liftIO (osPathToFilePathIO p)
+      case eFp of
+        Left err ->
+          throwError (fromFsError (FsError op p ("cannot encode OsPath losslessly for System.Directory: " <> err)))
+        Right fp ->
+          pure (p, fp)
 
 osPathToFilePathIO :: OsPath -> IO (Either Text FilePath)
 osPathToFilePathIO p = case coercionToPlatformTypes of
@@ -301,7 +357,7 @@ osPathToFilePathIO p = case coercionToPlatformTypes of
     let raw = SBS.fromShort (getPosixString (coerceWith co p))
      in if BS.elem 0 raw
           then pure (Left "path contains NUL byte")
-          else first (Text.pack . show) <$> try @SomeException (OsPath.decodeFS p)
+          else first (Text.pack . show) <$> trySync (OsPath.decodeFS p)
   Left _ ->
     case osToText p of
       Left err -> pure (Left err)

@@ -41,6 +41,10 @@ compileCmdTemplate raw =
 compileProgramToken :: TemplateToken -> ExpQ
 compileProgramToken (SpreadVar name) =
   fail ("Invalid [cmd|...|] template: spread interpolation '{" <> name <> "...}' cannot be used in program position")
+compileProgramToken (CompoundToken []) =
+  fail "Invalid [cmd|...|] template: empty program name"
+compileProgramToken (CompoundToken [LitPart lit])
+  | Text.null lit = fail "Invalid [cmd|...|] template: empty program name"
 compileProgramToken (CompoundToken parts) =
   compileCompoundParts parts
 

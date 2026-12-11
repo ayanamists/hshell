@@ -79,9 +79,14 @@ import Shell.Process (
 
 -- $overview
 --
--- @hshell@ runs external programs directly via @execve@ (never @\/bin\/sh -c@).
--- A command is a plain immutable t'Cmd' value built with the @[cmd|...|]@
--- QuasiQuoter, modified with pure functions, and executed through a 'Runner'.
+-- @hshell@ requires __GHC 9.10+__ (@base >= 4.20@, @os-string >= 2.0.7@,
+-- @process >= 1.6.23@).
+--
+-- @hshell@ launches external programs directly via @System.Process.proc@ (never
+-- @\/bin\/sh -c@; on Windows, batch files @.bat@\/@.cmd@ remain subject to
+-- @System.Process@ escaping rules). A command is a plain immutable t'Cmd' value
+-- built with the @[cmd|...|]@ QuasiQuoter, modified with pure functions, and
+-- executed through a 'Runner'.
 --
 -- A small build script looks like this:
 --
@@ -160,7 +165,7 @@ import Shell.Process (
 --
 -- 'sh' has type @Sh a -> IO (Either ShellError a)@, where
 -- @type Sh = ExceptT ShellError (ShellT IO)@. Because t'ShellError' implements
--- both 'AsCmdError' and 'Shell.FS.AsFsError', commands and "Shell.FS" calls
+-- both 'AsCmdError' and t'Shell.FS.AsFsError', commands and "Shell.FS" calls
 -- work together inside 'sh' and stop at the first error. Replace 'sh' with
 -- 'shTrace' to print each command (@$ ...@) to @stderr@ before running it.
 -- For a single command without 'withCwd' scoping, 'shRun' runs directly in any
@@ -225,7 +230,8 @@ import Shell.Process (
 -- * Double quotes (@\"...\"@) preserve spaces and newlines, support @\\\"@ and
 --   @\\\\@, and allow @{var}@.
 -- * Write @{{@ and @}}@ for literal braces (for example @{sha}^{{commit}}@ or
---   @jq@ filters).
+--   @jq@ filters). Because @|]@ ends any Haskell QuasiQuote even inside quotes,
+--   pass values containing @|]@ via @{var}@.
 -- * The program name itself accepts @{var}@ via 'ToArg'.
 --
 -- > let jqFilter = ".items[] | {name: .name}" :: Text
@@ -278,8 +284,8 @@ import Shell.Process (
 -- 'check' maps exit 0 to @True@ and any non-zero exit to @False@. 'runMaybe'
 -- maps exit 0 to @Just x@ and any non-zero exit to @Nothing@. Neither swallows
 -- 'CmdSpawnError' (missing binary), 'CmdTimeout', or 'CmdDecodeError'. If
--- @git@ is missing from @PATH@, @check [cmd|git diff --quiet|]@ returns
--- @Left (CmdSpawnError ...)@ rather than @Right False@.
+-- @git@ is missing from @PATH@, @sh (check [cmd|git diff --quiet|])@ returns
+-- @Left (ShellCmdError (CmdSpawnError ...))@ rather than @Right False@.
 --
 -- When you need the numeric exit code directly (for example, @diff@ returns 0
 -- for identical, 1 for differences, and 2 for errors), pair 'ignoreStatus'
@@ -319,10 +325,13 @@ import Shell.Process (
 -- * Environment deltas (applied on top of the inherited environment):
 --   'withEnv', 'withEnvOs', 'withEnvs', 'withEnvsOs', 'unsetEnv', 'unsetEnvOs'
 -- * Stdin: 'withStdin' ('ByteString'), 'withStdinText' ('Text')
--- * Limits: 'withTimeout' (seconds; kills the child process group on expiry),
---   'withMaxBytes' (per-stream capture limit; default 16 MiB)
+-- * Limits: 'withTimeout' (seconds; kills owned child process groups on expiry,
+--   escalating to @SIGKILL@ on POSIX; commands with inherited stdin share the
+--   caller's process group), 'withMaxBytes' (per-stream capture limit; default
+--   16 MiB; excess output is drained to EOF without blocking and truncated to
+--   the prefix)
 -- * Redaction: 'secret' (replaces arguments with @\<redacted\>@ in 'renderCmd',
---   'traceToStderr', and 'CmdError')
+--   'traceToStderr', and 'CmdError' command rendering)
 -- * Exit code: 'ignoreStatus'
 -- * Stdio wiring via t'StdioConfig': 'captureStdio' (default), 'inheritStdin',
 --   'inheritStdout', 'inheritStderr', 'inheritOutput', 'inheritStdio'
@@ -410,9 +419,9 @@ import Shell.Process (
 -- 'Shell.FS.listDir', 'Shell.FS.createDir', 'Shell.FS.copyFile',
 -- 'Shell.FS.removePath') require @(MonadError e m, Shell.FS.AsFsError e)@, so
 -- they work directly inside 'sh' (whose t'ShellError' implements both
--- 'AsCmdError' and 'Shell.FS.AsFsError'). Handle individual filesystem errors
+-- 'AsCmdError' and t'Shell.FS.AsFsError'). Handle individual filesystem errors
 -- locally with 'Shell.FS.tryFs', or map into custom error types that do not
--- implement 'Shell.FS.AsFsError' with 'Shell.FS.fsWith':
+-- implement t'Shell.FS.AsFsError' with 'Shell.FS.fsWith':
 --
 -- > import Data.Text (Text)
 -- > import Shell
@@ -481,7 +490,7 @@ import Shell.Process (
 -- @MonadReader@, @MonadError@, and @MonadState@ constraints pass through
 -- t'ShellT' automatically, so 'withCwd', 'withDefaultTimeout', "Shell.FS",
 -- 'runWith', and 'ask' all work without changing @App@. (If you implement
--- 'AsCmdError' and 'Shell.FS.AsFsError' for @AppError@, you can call 'run',
+-- 'AsCmdError' and t'Shell.FS.AsFsError' for @AppError@, you can call 'run',
 -- 'run_', and "Shell.FS" directly without 'runWith' or 'Shell.FS.fsWith'.)
 --
 -- > import Control.Monad.Except (ExceptT)
@@ -600,11 +609,13 @@ import Shell.Process (
 -- >   run_ [cmd|git fetch --no-tags origin|]
 -- >   run @Text [cmd|git rev-parse FETCH_HEAD|]
 --
--- Inside @shEff@, all of @hshell@ ('run', 'run_', 'runLive', 'withCwd',
--- 'withDefaultEnv', "Shell.FS", and 'bracket') works directly without orphan
--- instances or wrapper boilerplate, while outer code runs with
+-- Inside @shEff@, all command combinators ('run', 'run_', 'runLive', 'withCwd',
+-- 'withDefaultEnv', and 'bracket') work directly without orphan instances or
+-- wrapper boilerplate, while outer code runs with
 -- @runShellWith (traceToStderr localProcessRunner)@ in @IO@ or
--- @runPureEff . runShellPure fake@ in tests. The same @ExecCmd@ + @shEff@
+-- @runPureEff . runShellPure fake@ in tests. (To call "Shell.FS" inside
+-- @shEff@, add @IOE :> es@ and either use 'Shell.FS.tryFs' \/ 'Shell.FS.fsWith'
+-- or use t'ShellError' as the inner error type.) The same @ExecCmd@ + @shEff@
 -- pattern works in @hasura\/eff@ (@Control.Effect@). If a function heavily
 -- interleaves shell commands with other @Eff@ operations, you can also store
 -- t'ShellScope' directly in @Reader ShellScope@ (initialized with

@@ -138,6 +138,10 @@ osToTextLossy os = case coercionToPlatformTypes of
 --
 -- * An empty child returns the base.
 -- * An empty base or an absolute child returns the child.
+-- * On Windows, a rooted child without a drive (e.g. @\\logs@) inherits any drive
+--   prefix from the base (e.g. @D:\\repo@ + @\\logs@ -> @D:\\logs@), drive-relative
+--   children (e.g. @D:logs@) override the base, and a bare drive base (@D:@) joins
+--   without inserting a backslash (@D:@ + @logs@ -> @D:logs@).
 -- * Otherwise joins them with the platform path separator without duplicating trailing separators.
 combineOsPath :: OsPath -> OsPath -> OsPath
 combineOsPath outer inner = case coercionToPlatformTypes of
@@ -156,20 +160,29 @@ combineOsPath outer inner = case coercionToPlatformTypes of
         sep = BS.pack [0x5c, 0x00]
         slash = BS.pack [0x2f, 0x00]
         isAsciiLetter w = (w >= 0x41 && w <= 0x5a) || (w >= 0x61 && w <= 0x7a)
-        isWinAbs bs =
-          BS.isPrefixOf sep bs
-            || BS.isPrefixOf slash bs
-            || ( BS.length bs >= 4
-                  && BS.index bs 1 == 0
-                  && isAsciiLetter (BS.index bs 0)
-                  && BS.index bs 2 == 0x3a
-                  && BS.index bs 3 == 0
+        hasDrivePrefix bs =
+          BS.length bs >= 4
+            && BS.index bs 1 == 0
+            && isAsciiLetter (BS.index bs 0)
+            && BS.index bs 2 == 0x3a
+            && BS.index bs 3 == 0
+        isSepAt bs idx =
+          BS.length bs >= idx + 2
+            && ( (BS.index bs idx == 0x5c && BS.index bs (idx + 1) == 0)
+                  || (BS.index bs idx == 0x2f && BS.index bs (idx + 1) == 0)
                )
+        isUnc bs = isSepAt bs 0 && isSepAt bs 2
+        isRooted bs = isSepAt bs 0 && not (isUnc bs)
         hasTrailingSep bs = BS.isSuffixOf sep bs || BS.isSuffixOf slash bs
+        isBareDrive bs = hasDrivePrefix bs && BS.length bs == 4
         combined
           | BS.null bInner = bOuter
-          | BS.null bOuter || isWinAbs bInner = bInner
-          | hasTrailingSep bOuter = bOuter <> bInner
+          | BS.null bOuter || isUnc bInner || hasDrivePrefix bInner = bInner
+          | isRooted bInner =
+              if hasDrivePrefix bOuter
+                then BS.take 4 bOuter <> bInner
+                else bInner
+          | hasTrailingSep bOuter || isBareDrive bOuter = bOuter <> bInner
           | otherwise = bOuter <> sep <> bInner
      in coerceWith (sym co) (WindowsString (SBS.toShort combined))
 
@@ -190,8 +203,8 @@ defaultStdioConfig :: StdioConfig
 defaultStdioConfig = StdioConfig False False False
 
 -- | Pure description of an external command invocation.
--- Commands are executed directly via @execve@ without @\/bin\/sh -c@; program names
--- and arguments are stored as 'OsString' values.
+-- Commands are executed directly without invoking @\/bin\/sh -c@ (via
+-- @System.Process.proc@); program names and arguments are stored as 'OsString' values.
 data Cmd = Cmd
   { cmdProgram :: OsString
   , cmdArgs :: [OsString]
@@ -291,10 +304,17 @@ withTimeout :: Int -> Cmd -> Cmd
 withTimeout secs c = c{cmdTimeoutSeconds = Just secs}
 
 -- | Cap captured stdout and stderr bytes per stream (default 16 MiB).
+--
+-- Output beyond this cap is drained to EOF without blocking the child process
+-- and truncated to the captured prefix. Non-positive values clamp to 0 bytes.
 withMaxBytes :: Int64 -> Cmd -> Cmd
 withMaxBytes bytes c = c{cmdMaxOutputBytes = Just bytes}
 
--- | Redact all arguments in 'renderCmd', traces, and error messages.
+-- | Redact all arguments in 'renderCmd', traces, and 'CmdError' command rendering.
+--
+-- Note: this does not redact derived 'Show' output on t'Cmd' or any secret data
+-- the child process itself echoes to stdout\/stderr. Pass credentials via
+-- 'withStdinText' when the target program supports it.
 secret :: Cmd -> Cmd
 secret c = c{cmdSecret = True}
 
@@ -419,7 +439,7 @@ data CmdError
     CmdDecodeError Text Text
   deriving stock (Eq, Show)
 
--- | Format a 'CmdError' into a single-line message.
+-- | Format a 'CmdError' into a human-readable diagnostic message.
 formatCmdError :: CmdError -> Text
 formatCmdError (CmdSpawnError rendered reason) =
   rendered <> " failed to run: " <> reason
@@ -437,7 +457,7 @@ instance Exception CmdError where
 
 -- | Error types that can embed a 'CmdError'.
 --
--- Implemented by 'CmdError' itself and by "Shell.Process"'s 'Shell.Process.ShellError'.
+-- Implemented by 'CmdError' itself and by "Shell.Process"'s t'Shell.Process.ShellError'.
 -- Implement this class for your application error type to use 'Shell.run', 'Shell.run_',
 -- 'Shell.check', and 'Shell.runMaybe' directly without 'Shell.runWith'.
 class AsCmdError e where
@@ -475,37 +495,53 @@ newtype NullSeparated a = NullSeparated {unNullSeparated :: a}
 class FromResult a where
   fromResult :: Cmd -> Either CmdError CmdOutput -> Either CmdError a
 
+-- Enforce exit-code 0 for runners that return raw non-zero CmdOutput
+-- unless ignoreStatus is set on the command.
+enforceExitStatus :: Cmd -> Either CmdError CmdOutput -> Either CmdError CmdOutput
+enforceExitStatus c (Right out)
+  | outExitCode out /= 0 && not (cmdIgnoreStatus c) =
+      Left
+        ( CmdFailed
+            (renderCmd c)
+            (outExitCode out)
+            (Text.decodeUtf8With lenientDecode (outStdout out))
+            (Text.decodeUtf8With lenientDecode (outStderr out))
+        )
+enforceExitStatus _ res = res
+
 instance FromResult () where
-  fromResult _ = fmap (const ())
+  fromResult c = fmap (const ()) . enforceExitStatus c
 
 instance FromResult CmdOutput where
-  fromResult _ = id
+  fromResult = enforceExitStatus
 
 instance FromResult ByteString where
-  fromResult _ = fmap outStdout
+  fromResult c = fmap outStdout . enforceExitStatus c
 
 instance FromResult OsString where
-  fromResult _ = fmap (osFromRawBytes . stripSingleTrailingNewlineBytes . outStdout)
+  fromResult c = fmap (osFromRawBytes . stripSingleTrailingNewlineBytes . outStdout) . enforceExitStatus c
 
 instance FromResult [OsString] where
-  fromResult _ = fmap (map osFromRawBytes . splitLinesBytes . outStdout)
+  fromResult c = fmap (map osFromRawBytes . splitLinesBytes . outStdout) . enforceExitStatus c
 
 instance FromResult (NullSeparated [OsString]) where
-  fromResult _ = fmap (NullSeparated . map osFromRawBytes . splitNullBytes . outStdout)
+  fromResult c = fmap (NullSeparated . map osFromRawBytes . splitNullBytes . outStdout) . enforceExitStatus c
 
 instance FromResult Text where
   fromResult c res = do
-    out <- res
+    out <- enforceExitStatus c res
     case Text.decodeUtf8' (outStdout out) of
       Left err -> Left (CmdDecodeError (renderCmd c) ("invalid UTF-8: " <> Text.pack (show err)))
       Right txt -> Right (stripSingleTrailingNewline txt)
 
 instance FromResult LossyText where
-  fromResult _ = fmap (LossyText . stripSingleTrailingNewline . Text.decodeUtf8With lenientDecode . outStdout)
+  fromResult c =
+    fmap (LossyText . stripSingleTrailingNewline . Text.decodeUtf8With lenientDecode . outStdout)
+      . enforceExitStatus c
 
 instance FromResult [Text] where
   fromResult c res = do
-    out <- res
+    out <- enforceExitStatus c res
     case Text.decodeUtf8' (outStdout out) of
       Left err -> Left (CmdDecodeError (renderCmd c) ("invalid UTF-8: " <> Text.pack (show err)))
       Right txt -> Right (map stripCR (Text.lines txt))
@@ -514,14 +550,14 @@ instance FromResult [Text] where
 
 instance FromResult Value where
   fromResult c res = do
-    out <- res
+    out <- enforceExitStatus c res
     case eitherDecodeStrict' (outStdout out) of
       Left err -> Left (CmdDecodeError (renderCmd c) ("invalid JSON: " <> Text.pack err))
       Right val -> Right val
 
 instance (FromJSON a) => FromResult (Json a) where
   fromResult c res = do
-    out <- res
+    out <- enforceExitStatus c res
     case eitherDecodeStrict' (outStdout out) of
       Left err -> Left (CmdDecodeError (renderCmd c) ("invalid JSON: " <> Text.pack err))
       Right val -> Right (Json val)
@@ -561,16 +597,21 @@ splitLinesBytes :: ByteString -> [ByteString]
 splitLinesBytes bs
   | BS.null bs = []
   | otherwise =
-      let trimmed = maybe bs id (BS.stripSuffix "\n" bs)
+      let parts = BS.split 0x0a bs
+          trimmed = case reverse parts of
+            ("" : rest) -> reverse rest
+            _ -> parts
           stripCR line = maybe line id (BS.stripSuffix "\r" line)
-       in map stripCR (BS.split 0x0a trimmed)
+       in map stripCR trimmed
 
 splitNullBytes :: ByteString -> [ByteString]
 splitNullBytes bs
   | BS.null bs = []
   | otherwise =
-      let trimmed = maybe bs id (BS.stripSuffix "\0" bs)
-       in BS.split 0x00 trimmed
+      let parts = BS.split 0x00 bs
+       in case reverse parts of
+            ("" : rest) -> reverse rest
+            _ -> parts
 
 -- ---------------------------------------------------------------------------
 -- Pure compile-time template lexer
@@ -703,8 +744,13 @@ lexToken input = do
       (_, _ : _) -> Left UnclosedBrace
 
   mergeLiterals [] = []
-  mergeLiterals (LitPart a : LitPart b : xs) = mergeLiterals (LitPart (a <> b) : xs)
+  mergeLiterals xs@(LitPart _ : _) =
+    let (lits, rest) = span isLit xs
+     in LitPart (Text.concat [t | LitPart t <- lits]) : mergeLiterals rest
   mergeLiterals (x : xs) = x : mergeLiterals xs
+
+  isLit (LitPart _) = True
+  isLit _ = False
 
 isValidHaskellVar :: String -> Bool
 isValidHaskellVar s = case splitDots s of
@@ -714,13 +760,39 @@ isValidHaskellVar s = case splitDots s of
         ident = last segments
      in all isValidModSegment quals && isValidIdent ident
  where
-  splitDots [] = []
   splitDots xs =
-    let (seg, rest) = break (== '.') xs
-     in case rest of
-          [] -> [seg]
-          (_ : more) -> seg : splitDots more
+    case break (== '.') xs of
+      (seg, []) -> [seg]
+      (seg, _ : more) -> seg : splitDots more
   isValidModSegment [] = False
   isValidModSegment (c : cs) = isAsciiUpper c && all (\x -> isAlphaNum x || x == '_') cs
   isValidIdent [] = False
-  isValidIdent (c : cs) = (isAsciiLower c || c == '_') && all (\x -> isAlphaNum x || x == '_' || x == '\'') cs
+  isValidIdent "_" = False
+  isValidIdent ident@(c : cs) =
+    ident `notElem` reservedKeywords
+      && (isAsciiLower c || c == '_')
+      && all (\x -> isAlphaNum x || x == '_' || x == '\'') cs
+  reservedKeywords =
+    [ "case"
+    , "class"
+    , "data"
+    , "default"
+    , "deriving"
+    , "do"
+    , "else"
+    , "foreign"
+    , "if"
+    , "import"
+    , "in"
+    , "infix"
+    , "infixl"
+    , "infixr"
+    , "instance"
+    , "let"
+    , "module"
+    , "newtype"
+    , "of"
+    , "then"
+    , "type"
+    , "where"
+    ]

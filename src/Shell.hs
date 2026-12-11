@@ -8,7 +8,7 @@
 -- | @mtl@-style, @xshell@-inspired subprocess and scripting library for Haskell.
 --
 -- Built around an @mtl@-style interface ('MonadShell', t'ShellT', classy
--- 'AsCmdError' \/ 'Shell.FS.AsFsError') on top of a pure t'Cmd' \/ 'Runner' \/
+-- 'AsCmdError' \/ t'Shell.FS.AsFsError') on top of a pure t'Cmd' \/ 'Runner' \/
 -- t'ShellScope' core, so it works out of the box for standalone scripts
 -- ("Shell.Process"), @mtl@ \/ @ReaderT@ \/ @RIO@ applications, effect systems
 -- (@effectful@, @eff@), and pure @State@ unit tests.
@@ -20,7 +20,7 @@
 -- == Goals
 --
 -- * Represent commands as pure t'Cmd' values parsed at compile time by
---   @[cmd|...|]@ and executed directly via @execve@ without @\/bin\/sh -c@.
+--   @[cmd|...|]@ and executed directly without @\/bin\/sh -c@.
 -- * Decode command stdout by return type ('FromResult'), failing on non-zero
 --   exit codes by default unless the caller uses 'check', 'runMaybe', or
 --   'ignoreStatus'.
@@ -146,7 +146,7 @@ import Data.Int (Int64)
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.IO qualified as TIO
-import Shell.Cmd hiding (cmd)
+import Shell.Cmd hiding (LexError (..), TemplatePart (..), TemplateToken (..), cmd, lexTemplate)
 import Shell.Cmd qualified as Cmd
 import Shell.QQ qualified as QQ
 import System.IO (stderr)
@@ -289,8 +289,13 @@ withCwdText dir = withCwdOs (osFromText dir)
 currentCwd :: (MonadShell m) => m (Maybe OsPath)
 currentCwd = shellScopeCwd <$> askShellScope
 
--- | Apply a command modifier for the duration of an inner action
--- (@per-command > inner scope > outer scope@).
+-- | Apply an arbitrary command transformation for the duration of an inner action.
+--
+-- Outer 'localCmd' transformations run after inner scopes and per-command modifiers,
+-- so use the named default combinators ('withDefaultEnv', 'withDefaultTimeout',
+-- 'withDefaultMaxBytes', 'withSecretScope') when you want @per-command > inner > outer@
+-- precedence, and use 'withCwd' (not 'inDir' inside 'localCmd') for working directories
+-- so 'currentCwd' and "Shell.FS" stay in sync.
 localCmd :: (MonadShell m) => (Cmd -> Cmd) -> m a -> m a
 localCmd f = localShellScope (pushScopeCmd f)
 
@@ -326,18 +331,20 @@ withDefaultMaxBytes bytes = localCmd (\c -> c{cmdMaxOutputBytes = cmdMaxOutputBy
 withSecretScope :: (MonadShell m) => m a -> m a
 withSecretScope = localCmd secret
 
-execScoped :: (MonadShell m) => Runner m
+execScoped :: (MonadShell m) => Cmd -> m (Cmd, Either CmdError CmdOutput)
 execScoped c = do
   scope <- askShellScope
-  execCmdRaw (applyShellScope scope c)
+  let c' = applyShellScope scope c
+  raw <- execCmdRaw c'
+  pure (c', raw)
 
 -- | Execute a command and decode its stdout via 'FromResult', requiring exit code 0
 -- (unless 'ignoreStatus' is set). The result type @a@ is the first type parameter for
 -- concise @TypeApplications@ (e.g. @run \@Text@).
 run :: forall a e m. (MonadShell m, MonadError e m, AsCmdError e, FromResult a) => Cmd -> m a
 run c = do
-  raw <- execScoped c
-  either (throwError . fromCmdError) pure (fromResult c raw)
+  (c', raw) <- execScoped c
+  either (throwError . fromCmdError) pure (fromResult c' raw)
 
 -- | Execute a command, asserting exit code 0 and discarding stdout.
 run_ :: (MonadShell m, MonadError e m, AsCmdError e) => Cmd -> m ()
@@ -357,21 +364,21 @@ runInteractive = run_ . inheritStdio
 -- on non-zero exit. Spawn, timeout, and decode errors still raise 'CmdError'.
 runMaybe :: forall a e m. (MonadShell m, MonadError e m, AsCmdError e, FromResult a) => Cmd -> m (Maybe a)
 runMaybe c = do
-  raw <- execScoped c
-  either (throwError . fromCmdError) pure (maybeResult c raw)
+  (c', raw) <- execScoped c
+  either (throwError . fromCmdError) pure (maybeResult c' raw)
 
 -- | Execute a command and return 'True' on exit code 0 or 'False' on non-zero exit.
 -- Spawn and timeout errors still raise 'CmdError'.
 check :: (MonadShell m, MonadError e m, AsCmdError e) => Cmd -> m Bool
 check c = do
-  raw <- execScoped c
+  (_, raw) <- execScoped c
   either (throwError . fromCmdError) pure (checkResult raw)
 
 -- | Like 'run', mapping 'CmdError' into a custom error type @e@.
 runWith :: forall a e m. (MonadShell m, MonadError e m, FromResult a) => (CmdError -> e) -> Cmd -> m a
 runWith mapErr c = do
-  raw <- execScoped c
-  either (throwError . mapErr) pure (fromResult c raw)
+  (c', raw) <- execScoped c
+  either (throwError . mapErr) pure (fromResult c' raw)
 
 -- | Like 'run_', mapping 'CmdError' into a custom error type @e@.
 runWith_ :: (MonadShell m, MonadError e m) => (CmdError -> e) -> Cmd -> m ()
@@ -383,26 +390,26 @@ runMaybeWith
    . (MonadShell m, MonadError e m, FromResult a)
   => (CmdError -> e) -> Cmd -> m (Maybe a)
 runMaybeWith mapErr c = do
-  raw <- execScoped c
-  either (throwError . mapErr) pure (maybeResult c raw)
+  (c', raw) <- execScoped c
+  either (throwError . mapErr) pure (maybeResult c' raw)
 
 -- | Like 'check', mapping 'CmdError' into a custom error type @e@.
 checkWith :: (MonadShell m, MonadError e m) => (CmdError -> e) -> Cmd -> m Bool
 checkWith mapErr c = do
-  raw <- execScoped c
+  (_, raw) <- execScoped c
   either (throwError . mapErr) pure (checkResult raw)
 
 -- | Execute a command and return @Either CmdError a@ without requiring 'MonadError'.
 tryRun :: forall a m. (MonadShell m, FromResult a) => Cmd -> m (Either CmdError a)
-tryRun c = fromResult c <$> execScoped c
+tryRun c = uncurry fromResult <$> execScoped c
 
 -- | Like 'runMaybe', returning @Either CmdError (Maybe a)@ without requiring 'MonadError'.
 tryRunMaybe :: forall a m. (MonadShell m, FromResult a) => Cmd -> m (Either CmdError (Maybe a))
-tryRunMaybe c = maybeResult c <$> execScoped c
+tryRunMaybe c = uncurry maybeResult <$> execScoped c
 
 -- | Like 'check', returning @Either CmdError Bool@ without requiring 'MonadError'.
 tryCheck :: (MonadShell m) => Cmd -> m (Either CmdError Bool)
-tryCheck c = checkResult <$> execScoped c
+tryCheck c = checkResult . snd <$> execScoped c
 
 -- ---------------------------------------------------------------------------
 -- Control flow
